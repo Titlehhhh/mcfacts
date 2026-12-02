@@ -2,6 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.CommandLine;
 using System.CommandLine.Invocation;
+using System.Linq;
+using System.Reflection;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace McFacts.Cli;
@@ -33,6 +36,25 @@ internal static class CliApplication
 
     private const string FilterDescription =
         "Keep only ids that contain every '|'-separated token of this text.";
+
+    /// <summary>
+    /// The package version, taken from the assembly metadata like the framework's own
+    /// <c>--version</c> did, so the two cannot drift apart.
+    /// </summary>
+    internal static string InformationalVersion { get; } =
+        WithoutBuildMetadata(
+            typeof(CliApplication).Assembly
+                .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
+            ?? typeof(CliApplication).Assembly.GetName().Version?.ToString()
+            ?? "unknown");
+
+    private static string WithoutBuildMetadata(string version)
+    {
+        // The SDK appends "+<commit>" to the informational version when it can see the git
+        // repository; that build metadata is not part of the released version.
+        var plus = version.IndexOf('+');
+        return plus < 0 ? version : version[..plus];
+    }
 
     internal static async Task<int> RunAsync(string[] args)
     {
@@ -102,6 +124,18 @@ internal static class CliApplication
 
         var commands = new CliCommands(data, format);
         var root = new RootCommand(Description) { data, format };
+
+        // `--version` keeps its standard option (name, help text, abbreviation) but reports the
+        // data checkout after the version line, and unlike the framework's default action it
+        // accepts the global --data option so the version can describe that checkout.
+        var versionOption = root.Options.OfType<VersionOption>().FirstOrDefault();
+        if (versionOption is not null)
+        {
+            // The stock validator rejects "--version --data ..."; this version wants the global
+            // --data option so it can describe that checkout.
+            versionOption.Validators.Clear();
+            versionOption.Action = new VersionAction(commands.Version);
+        }
 
         Command NewCommand(string name, string description, params Option[] options)
         {
@@ -248,6 +282,17 @@ internal static class CliApplication
 
     private static Option<T> NewOption<T>(string name, string description) =>
         new(name) { Description = description };
+
+    /// <summary>
+    /// The <c>--version</c> handler. The framework's action type is internal, so the option's
+    /// action is supplied through this thin adapter; it runs the normal command-shaped handler
+    /// and returns its exit code.
+    /// </summary>
+    private sealed class VersionAction(Func<ParseResult, Task<int>> handler) : AsynchronousCommandLineAction
+    {
+        public override Task<int> InvokeAsync(ParseResult parseResult, CancellationToken cancellationToken) =>
+            handler(parseResult);
+    }
 }
 
 

@@ -218,6 +218,49 @@ internal sealed class CliCommands
         return CliApplication.Ok;
     }
 
+    /// <summary>
+    /// The <c>--version</c> payload: the tool version plus a one-line description of the data
+    /// checkout. The data line is best effort: an unconfigured or broken checkout still exits 0
+    /// and says why, so the tool version is always readable.
+    /// </summary>
+    internal async Task<int> Version(ParseResult parseResult)
+    {
+        Console.Out.WriteLine($"mcfacts {CliApplication.InformationalVersion}");
+
+        var dataRoot = parseResult.GetValue(_data);
+        if (string.IsNullOrWhiteSpace(dataRoot) &&
+            string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(MinecraftPaths.RootEnvironmentVariable)))
+        {
+            Console.Out.WriteLine("data: not configured (--data or MCFACTS_DATA)");
+            return CliApplication.Ok;
+        }
+
+        try
+        {
+            MinecraftPaths.UseDataRoot(dataRoot);
+            var summary = await ProtocolDataLoader.SummarizeAsync(new ProtocolDataOptions());
+            Console.Out.WriteLine(
+                $"data {summary.MinecraftVersion} (pv {summary.ProtocolVersion}), " +
+                $"{summary.ProtocolCount} protocols, fingerprint {summary.Fingerprint}");
+        }
+        catch (Exception exception)
+        {
+            Console.Out.WriteLine($"data: unavailable ({Describe(exception)})");
+        }
+
+        return CliApplication.Ok;
+    }
+
+    private static string Describe(Exception exception)
+    {
+        var message = exception.Message;
+        if (string.IsNullOrWhiteSpace(message))
+            return exception.GetType().Name;
+
+        var newline = message.IndexOfAny(['\r', '\n']);
+        return (newline < 0 ? message : message[..newline]).Trim();
+    }
+
     internal async Task<int> Stats(ParseResult parseResult)
     {
         if (!TryResolveFormat(parseResult, out var format, out var formatError))

@@ -6,7 +6,7 @@
         <Nullable>enable</Nullable>
     </PropertyGroup>
     <ItemGroup>
-        <PackageReference Include="Humanizer" Version="3.0.1" />
+        <PackageReference Include="Humanizer" Version="3.0.10" />
     </ItemGroup>
     <ItemGroup>
         <InternalsVisibleTo Include="McFacts.Protocol" />

@@ -72,7 +72,9 @@ public static class MinecraftPaths
                 $"The minecraft-data checkout root '{root}' does not exist.");
         }
 
-        var dataPath = AbsolutePath.Create(root) / DataFolderName;
+        // TruePath 2.0's AbsolutePath.Create rejects relative paths; --data is documented as a
+        // path from the shell, which may be relative to the working directory.
+        var dataPath = AbsolutePath.Create(Path.GetFullPath(root)) / DataFolderName;
         if (!Directory.Exists(dataPath.Value))
         {
             throw new InvalidOperationException(

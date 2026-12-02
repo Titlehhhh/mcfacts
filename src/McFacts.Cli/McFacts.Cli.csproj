@@ -9,6 +9,12 @@
          their build changes; `dotnet build` (no RID) still produces the framework-dependent
          output used in development. -->
     <PublishAot>true</PublishAot>
+    <!-- RID-specific tool packaging: a pointer package plus one self-contained package per
+         RID. Native AOT cannot cross-compile between operating systems, so `dotnet pack`
+         without -r only builds the RIDs this machine can publish (win-x64 on Windows), and
+         `dotnet pack -r <rid>` builds one RID on a matching host. CI supplies the rest. -->
+    <RuntimeIdentifiers>win-x64;linux-x64;linux-arm64;osx-arm64;osx-x64</RuntimeIdentifiers>
+    <ToolPackageRuntimeIdentifiers>win-x64;linux-x64;linux-arm64;osx-arm64;osx-x64</ToolPackageRuntimeIdentifiers>
   </PropertyGroup>
 
   <PropertyGroup>
@@ -17,7 +23,27 @@
     <PackageId>mcfacts</PackageId>
     <Version>0.1.0-alpha.1</Version>
     <Description>Protocol facts for the Minecraft Java protocol, read from a minecraft-data checkout.</Description>
+    <PackageOutputPath>$(MSBuildThisFileDirectory)../../artifacts/packages</PackageOutputPath>
   </PropertyGroup>
+
+  <!-- The tool package is a deployment artifact: symbol files are not shipped. Debug builds
+       keep them for local work; Release builds do not generate the tool's own .pdb, and the
+       target below drops any symbol file that a stale publish folder may still contain. -->
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+  </PropertyGroup>
+
+  <!-- `PackTool` globs the publish folder, which can still hold symbol files from earlier
+       builds (the pack input is not cleaned). Drop them from the package explicitly so a
+       Release package never ships a .pdb, whatever is lying around in bin/. -->
+  <Target Name="ExcludeToolSymbolsFromPackage" AfterTargets="PackTool"
+          Condition="'$(Configuration)' == 'Release'">
+    <ItemGroup>
+      <TfmSpecificPackageFile Remove="@(TfmSpecificPackageFile)"
+                              Condition="'%(Extension)' == '.pdb'" />
+    </ItemGroup>
+  </Target>
 
   <ItemGroup>
     <ProjectReference Include="..\McFacts.Protocol\McFacts.Protocol.csproj" />

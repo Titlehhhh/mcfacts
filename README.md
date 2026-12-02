@@ -44,10 +44,49 @@ dotnet run --project src/McFacts.Cli -- stats --format toon
 Install as a local/global tool (build output only — the package is not published to a feed):
 
 ```powershell
-dotnet pack src/McFacts.Cli -c Release -o ./nupkg
-dotnet tool install --global --add-source ./nupkg mcfacts
+dotnet pack src/McFacts.Cli -c Release
+dotnet tool install --global --prerelease --add-source ./artifacts/packages mcfacts
 mcfacts versions --data ../minecraft-data --format toon
 ```
+
+`--prerelease` is needed because the version (`0.1.0-alpha.1`) is a prerelease; pin it with
+`--version 0.1.0-alpha.1` instead if you prefer.
+
+## Packaging: pointer package plus RID packages
+
+The CLI is Native AOT, so every shipped binary is platform-specific. The project packs a
+small **pointer package** (`mcfacts.<version>.nupkg`, metadata only) that lists one
+**RID package** per platform (`mcfacts.<rid>.<version>.nupkg`, one self-contained native
+binary). `dotnet tool install` reads the pointer, picks the package for the current machine
+and runs the native binary; installing the same pointer on another OS picks that OS's package.
+
+`ToolPackageRuntimeIdentifiers` lists the platforms the package supports:
+
+```text
+win-x64; linux-x64; linux-arm64; osx-arm64; osx-x64
+```
+
+Native AOT cannot cross-compile between operating systems, so a machine can only build the
+package(s) for its own OS. Plain `dotnet pack` creates the pointer package and the RID packages
+this host can build; on Windows that is only `win-x64`.
+
+```powershell
+# pointer package + every RID this host can publish (win-x64 on Windows)
+dotnet pack src/McFacts.Cli -c Release
+
+# one RID, on a host with the same OS (CI does these)
+dotnet pack src/McFacts.Cli -c Release -r linux-x64      # Linux x64 runner
+dotnet pack src/McFacts.Cli -c Release -r linux-arm64    # Linux arm64 runner
+dotnet pack src/McFacts.Cli -c Release -r osx-arm64      # macOS arm64 runner
+dotnet pack src/McFacts.Cli -c Release -r osx-x64        # macOS x64 runner
+```
+
+All packages land in `artifacts/packages/`. A release needs the pointer package plus every RID
+package; build the pointer once on any host and each RID package on its matching runner.
+Release packages carry no `*.pdb`.
+
+`dotnet build` without a RID is unaffected: it still produces the framework-dependent
+development output.
 
 ## Commands
 

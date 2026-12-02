@@ -206,6 +206,14 @@ internal static class ProtocolModelCache
     }
 
     /// <summary>
+    /// The fingerprint of the data the model is derived from, in the same form the cache file
+    /// name carries it. Exposed for the <c>--version</c> data line, which reports the first
+    /// bytes of it without touching any <c>protocol.json</c>.
+    /// </summary>
+    internal static byte[] Fingerprint(ProtocolMap map, ProtocolDataOptions options) =>
+        ComputeFingerprintBytes(map, options);
+
+    /// <summary>
     /// Fingerprint of everything the model depends on: the format version, the protocol range,
     /// <c>dataPaths.json</c>, the size and modification time of every in-range
     /// <c>protocol.json</c>, and the protocol-number-to-file mapping (which a
