@@ -13,11 +13,22 @@ public sealed class ProtodefNamespace : ProtodefType
     public override bool TryReplaceChild(string? key, ProtodefType oldChild, ProtodefType newChild)
     {
         base.TryReplaceChild(key, oldChild, newChild);
-        ArgumentException.ThrowIfNullOrEmpty(key);
-        if (Types[key] == oldChild || key == "types")
+
+        if (key is not null
+            && Types.TryGetValue(key, out var candidate)
+            && ReferenceEquals(candidate, oldChild))
         {
             Types[key] = newChild;
             return true;
+        }
+
+        foreach (var item in Types)
+        {
+            if (ReferenceEquals(item.Value, oldChild))
+            {
+                Types[item.Key] = newChild;
+                return true;
+            }
         }
 
         return false;

@@ -25,10 +25,13 @@ public static class ProtocolValidator
     /// malformed protocol: an unexpected failure while reading one namespace is reported as a
     /// problem like any other.
     /// </summary>
-    public static IReadOnlyList<string> FindProblems(ProtodefProtocol protocol, ProtocolInfo info)
+    public static IReadOnlyList<string> FindProblems(
+        ProtodefProtocol protocol,
+        ProtocolInfo info,
+        DataRoot dataRoot)
     {
         var problems = new List<string>();
-        var relativePath = $"{info.Path.RelativeTo(MinecraftPaths.DataPath)}";
+        var relativePath = $"{info.Path.RelativeTo(dataRoot.DataPath)}";
 
         foreach (var ns in protocol.EnumerateNamespaces())
         {

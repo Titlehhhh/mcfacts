@@ -74,7 +74,7 @@ this host can build; on Windows that is only `win-x64`.
 # pointer package + every RID this host can publish (win-x64 on Windows)
 dotnet pack src/McFacts.Cli -c Release
 
-# one RID, on a host with the same OS (CI does these)
+# one RID, on a host with the same OS
 dotnet pack src/McFacts.Cli -c Release -r linux-x64      # Linux x64 runner
 dotnet pack src/McFacts.Cli -c Release -r linux-arm64    # Linux arm64 runner
 dotnet pack src/McFacts.Cli -c Release -r osx-arm64      # macOS arm64 runner
@@ -90,25 +90,30 @@ development output.
 
 ## Commands
 
-```text
-packets [--filter text]                      types [--filter text]
-native-types                                 types-by-kind
-usage [--top N] [--kind packet|type|shape|native]
-users <id>                                   deps <id>
-packet <packet-id>                           type <type-id>
-composition <packet-id>
-ids <packet-id>                              ids --pv N [--ns play] [--direction toClient|toServer]
-chunks [--kind all|packet|type] [--filter text] [--max-chars N]
-stats                                        versions
-entity-types [--pv N] [--filter text]
-order                                        graph [--ns play] [--direction toClient] [--include-types false]
-data build-cache
-```
+`mcfacts --help` is the canonical list, including every option and its default; each subcommand
+also answers `<command> --help`. At a glance:
+
+| Command | Answers |
+| --- | --- |
+| `packets`, `types`, `native-types`, `types-by-kind` | What exists, optionally filtered, grouped by kind |
+| `packet`, `type` | The schema of one packet or type in every protocol range it exists in |
+| `usage`, `users`, `deps` | Who uses a target, and what a packet or type depends on |
+| `composition` | The named types a packet is composed of |
+| `ids` | Numeric wire ids of one packet, or of every packet at one protocol version |
+| `chunks` | Deterministic RAG text chunks built from packets and types |
+| `stats`, `versions`, `entity-types` | Counts, protocol-number-to-release mapping, entity registries |
+| `order`, `graph` | Type build order and the packet/type dependency graph |
+| `validate` | Data-integrity check: problems on stderr, exit code 5 |
+| `data build-cache` | Precompute the model next to a checkout |
 
 Every command takes `--data <checkout root>` and `--format json|toon` (default `json`).
 
-Exit codes: `0` ok, `1` unexpected error, `2` invalid args, `3` not found, `4` load error,
-`5` invalid format.
+Exit codes: `0` ok, `1` unexpected error, `2` invalid args, `3` not found,
+`4` data load error, `5` data validation failed.
+
+An invalid option value — `--format`, `--kind`, `--pv`, `--top`, `--max-chars`, or a missing
+argument — is invalid args (`2`), never a data error: the CLI checks the request before it
+touches the checkout.
 
 ## Precomputed model cache
 

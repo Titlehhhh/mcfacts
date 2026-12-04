@@ -22,29 +22,6 @@ public sealed class ProtodefBitField : ProtodefType, IEnumerable<ProtodefBitFiel
 
     
 
-    public override bool Equals(object? obj)
-    {
-        if (obj is ProtodefBitField other)
-        {
-            return other.nodes.SequenceEqual(nodes);
-        }
-
-        return false;
-    }
-
-    public override int GetHashCode()
-    {
-        unchecked
-        {
-            int hash = 0;
-            foreach (var node in nodes)
-            {
-                hash = (hash * 397) ^ (node?.GetHashCode() ?? 0);
-            }
-            return hash;
-        }
-    }
-
     public IEnumerator<ProtodefBitFieldNode> GetEnumerator()
     {
         return nodes.GetEnumerator();

@@ -1,7 +1,11 @@
-﻿using MinecraftData;
+﻿using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using MinecraftData;
 using Protodef;
 using TruePath;
-using TruePath.SystemIo;
 
 namespace ProtoCore;
 
@@ -28,60 +32,46 @@ public static class ProtocolLoader
     /// <c>version.json</c>, filtered to the requested protocol range. No <c>protocol.json</c>
     /// is read, so this is the cheap path for commands that only need the version list.
     /// </summary>
-    public static async Task<ProtocolCatalog> LoadCatalogAsync(int minVersion, int maxVersion)
+    public static ProtocolCatalog LoadCatalog(
+        DataRoot dataRoot,
+        int minVersion,
+        int maxVersion,
+        CancellationToken cancellationToken = default) =>
+        ProtocolCatalog.Create(dataRoot, minVersion, maxVersion, cancellationToken);
+
+    public static ProtocolCatalog LoadProtocols(
+        DataRoot dataRoot,
+        int minVersion,
+        int maxVersion,
+        CancellationToken cancellationToken = default)
     {
-        var dict = await DataPathsHelper.GetPCDataPathsAsync();
-
-        var catalog = new ProtocolCatalog();
-        foreach (var item in dict)
-        {
-            var protocolDir = MinecraftPaths.DataPath / item.Value.Protocol;
-            var versionDir = MinecraftPaths.DataPath / item.Value.Version;
-
-
-            var versionFilePath = versionDir / "version.json";
-
-            var protocolFilePath = protocolDir / "protocol.json";
-
-            var versionFile = await VersionFile.DeserializeAsync(versionFilePath);
-
-            int ver = versionFile.Version;
-            if (ver >= minVersion && ver <= maxVersion)
-            {
-                catalog.Add(versionFile, protocolFilePath);
-            }
-        }
-
+        var catalog = LoadCatalog(dataRoot, minVersion, maxVersion, cancellationToken);
+        ParseInto(catalog, dataRoot, cancellationToken);
         return catalog;
-    }
-
-    public static async Task<ProtocolMap> LoadProtocolsAsync(int minVersion, int maxVersion)
-    {
-        var catalog = await LoadCatalogAsync(minVersion, maxVersion);
-        var protocolMap = new ProtocolMap(catalog);
-        await ParseIntoAsync(protocolMap);
-        return protocolMap;
     }
 
     /// <summary>
     /// Parses every in-range <c>protocol.json</c> and attaches the result to the catalogue
-    /// entries of an already built <paramref name="protocolMap"/>.
+    /// entries of an already built <paramref name="catalog"/>.
     /// </summary>
     /// <remarks>
-    /// This is the half of <see cref="LoadProtocolsAsync(int, int)"/> that actually reads the
-    /// protocol files. It is exposed so that a caller which already has the catalogue (for
-    /// example to look for a precomputed model) can skip re-reading <c>dataPaths.json</c> and
-    /// every <c>version.json</c>.
+    /// This is the half of <see cref="LoadProtocols"/> that actually reads the protocol files. It
+    /// is exposed so that a caller which already has the catalogue (for example to look for a
+    /// precomputed model) can skip re-reading <c>dataPaths.json</c> and every
+    /// <c>version.json</c>.
     /// </remarks>
-    public static async Task ParseIntoAsync(ProtocolMap protocolMap)
+    public static void ParseInto(
+        ProtocolCatalog catalog,
+        DataRoot dataRoot,
+        CancellationToken cancellationToken = default)
     {
         // Several protocol numbers can share one protocol.json (751, 753 and 754 all read
         // pc/1.16.2/protocol.json), so each unique file is parsed once and the resulting
         // protocol object is attached to every entry that references it. The protocol is only
         // read afterwards, so sharing the instance is safe.
-        var files = GroupByProtocolFile(protocolMap.Protocols.Values);
+        var files = GroupByProtocolFile(catalog.Protocols.Values);
 
-        var parsed = await ParseProtocolFilesAsync(files);
+        var parsed = ParseProtocolFiles(files, dataRoot, cancellationToken);
 
         // The entries are walked in protocol-number order so the attached instances stay
         // deterministic. Data validation is deliberately not part of this path: it checks the
@@ -90,7 +80,7 @@ public static class ProtocolLoader
         for (var index = 0; index < files.Count; index++)
         {
             foreach (var info in files[index].Entries)
-                info.Protocol = parsed[index]!;
+                catalog.AttachParsedProtocol(info, parsed[index]!);
         }
     }
 
@@ -99,20 +89,25 @@ public static class ProtocolLoader
     /// over the entries of each file, in protocol-number order. Nothing is attached to the
     /// catalogue and no repository is built: this is the <c>mcfacts validate</c> path.
     /// </summary>
-    public static async Task<ProtocolValidationResult> ValidateProtocolsAsync(
-        int minVersion, int maxVersion)
+    public static ProtocolValidationResult ValidateProtocols(
+        DataRoot dataRoot,
+        int minVersion,
+        int maxVersion,
+        CancellationToken cancellationToken = default)
     {
-        var catalog = await LoadCatalogAsync(minVersion, maxVersion);
-        var files = GroupByProtocolFile(new ProtocolMap(catalog).Protocols.Values);
+        var catalog = LoadCatalog(dataRoot, minVersion, maxVersion, cancellationToken);
+        var files = GroupByProtocolFile(catalog.Protocols.Values);
 
-        var parsed = await ParseProtocolFilesAsync(files);
+        var parsed = ParseProtocolFiles(files, dataRoot, cancellationToken);
 
         var problems = new List<string>();
         for (var index = 0; index < files.Count; index++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+
             var protocol = parsed[index]!;
             foreach (var info in files[index].Entries)
-                problems.AddRange(ProtocolValidator.FindProblems(protocol, info));
+                problems.AddRange(ProtocolValidator.FindProblems(protocol, info, dataRoot));
         }
 
         return new ProtocolValidationResult(files.Count, problems);
@@ -122,36 +117,40 @@ public static class ProtocolLoader
     /// Reads and parses the given <c>protocol.json</c> files and returns their protocols in the
     /// same order. Unreadable or unparsable files are reported on stderr and fail the load.
     /// </summary>
-    private static async Task<ProtodefProtocol?[]> ParseProtocolFilesAsync(
-        IReadOnlyList<ProtocolFile> files)
+    private static ProtodefProtocol?[] ParseProtocolFiles(
+        IReadOnlyList<ProtocolFile> files,
+        DataRoot dataRoot,
+        CancellationToken cancellationToken)
     {
         var parsed = new ProtodefProtocol?[files.Count];
         var errors = new Exception?[files.Count];
 
         // The files are independent: reading and parsing them concurrently does not touch any
         // mutable loader state, and the results land in per-file slots, so the assignment below
-        // stays deterministic.
+        // stays deterministic. The token cancels the loop between files.
         var parallelOptions = new ParallelOptions
         {
+            CancellationToken = cancellationToken,
             MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, MaxParseDegree)
         };
 
-        await Parallel.ForEachAsync(
-            Enumerable.Range(0, files.Count),
-            parallelOptions,
-            async (index, _) =>
-            {
-                try
-                {
-                    parsed[index] = await DeserializeProtocolAsync(files[index].Path);
-                }
-                catch (Exception exception)
-                {
-                    errors[index] = exception;
-                }
-            });
+        Parallel.For(0, files.Count, parallelOptions, index =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
 
-        ThrowIfAnyFileFailed(files, errors);
+            try
+            {
+                parsed[index] = DeserializeProtocol(files[index].Path);
+            }
+            catch (Exception exception)
+            {
+                errors[index] = exception;
+            }
+        });
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        ThrowIfAnyFileFailed(files, errors, dataRoot);
 
         return parsed;
     }
@@ -183,7 +182,10 @@ public static class ProtocolLoader
         return files;
     }
 
-    private static void ThrowIfAnyFileFailed(IReadOnlyList<ProtocolFile> files, Exception?[] errors)
+    private static void ThrowIfAnyFileFailed(
+        IReadOnlyList<ProtocolFile> files,
+        Exception?[] errors,
+        DataRoot dataRoot)
     {
         List<(ProtocolFile File, Exception Error)>? failures = null;
 
@@ -200,20 +202,20 @@ public static class ProtocolLoader
         foreach (var (file, error) in failures)
         {
             Console.Error.WriteLine(
-                $"Deserialize error in protocol {file.Path.RelativeTo(MinecraftPaths.DataPath)}");
+                $"Deserialize error in protocol {file.Path.RelativeTo(dataRoot.DataPath)}");
             Console.Error.WriteLine(error.Message);
         }
 
         throw new ProtocolLoadException(
             $"{failures.Count} protocol file(s) failed to deserialize: " +
             string.Join(", ", failures.Select(failure =>
-                failure.File.Path.RelativeTo(MinecraftPaths.DataPath))),
+                failure.File.Path.RelativeTo(dataRoot.DataPath))),
             failures[0].Error);
     }
 
-    static async Task<ProtodefProtocol> DeserializeProtocolAsync(AbsolutePath path)
+    private static ProtodefProtocol DeserializeProtocol(AbsolutePath path)
     {
-        var json = await path.ReadAllTextAsync();
-        return ProtodefProtocol.Deserialize(json);
+        var json = File.ReadAllText(path.Value);
+        return ProtodefProtocol.Deserialize(json, path.Value);
     }
 }

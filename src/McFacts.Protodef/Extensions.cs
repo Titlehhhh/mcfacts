@@ -1,53 +1,10 @@
-﻿using System.Text.Json;
-using System.Text.Json.Nodes;
-using System.Text.Json.Serialization;
-using Protodef.Converters;
-using Protodef.Enumerable;
+﻿using Protodef.Enumerable;
 using Protodef.Primitive;
 
 namespace Protodef;
 
 public static class Extensions
 {
-    public static void DeduplicateTypes(this ProtodefType root)
-    {
-        Stack<ProtodefType> stack = new();
-        stack.Push(root);
-
-        while (stack.Count > 0)
-        {
-            var current = stack.Pop();
-
-            foreach (var (key, child) in current.Children)
-            {
-                
-                if (child is ProtodefCustomType custom)
-                {
-                    var resolved = ResolveUpwards(current, custom.Name);
-
-                    if (resolved is null)
-                        throw new KeyNotFoundException(
-                            $"Custom type '{custom.Name}' not found in parent chain.");
-
-                    if (!ReferenceEquals(child, resolved))
-                    {
-                       
-                        if (!current.TryReplaceChild(key, child, resolved))
-                            throw new InvalidOperationException(
-                                $"Failed to replace type '{custom.Name}' in parent '{current.GetType().Name}'");
-                    }
-
-                   
-                    stack.Push(resolved);
-                }
-                else
-                {
-                    stack.Push(child);
-                }
-            }
-        }
-    }
-
     private static ProtodefType? ResolveUpwards(ProtodefType start, string name)
     {
         ProtodefType? node = start;
@@ -135,26 +92,6 @@ public static class Extensions
     /// <param name="type"></param>
     extension(ProtodefType type)
     {
-        public string ToJson()
-        {
-            return ProtodefJsonWriter.ToJson(type);
-        }
-        
-        public ProtodefType CreateDeduplicatedCopy()
-        {
-            if (type.Clone() is not ProtodefType clone)
-                throw new InvalidOperationException("Clone returned incorrect type");
-
-
-
-            clone.Parent = type.Parent;
-            clone.DeduplicateTypes();
-            clone.Parent = null;
-            clone.FixParentsRecursive();
-
-            return clone;
-        }
-
         /// <summary>
         /// Creates a deep clone with primitive alias types resolved to their real primitives.
         /// Complex named types (Slot, GameProfile, etc.) remain as ProtodefCustomType.

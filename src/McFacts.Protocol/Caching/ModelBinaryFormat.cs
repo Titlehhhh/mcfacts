@@ -2,8 +2,10 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
+using System.Security.Cryptography;
 using System.Text;
 using McFacts.Protocol.Repository;
+using MinecraftData;
 using Protodef;
 using Protodef.Enumerable;
 using Protodef.Primitive;
@@ -106,6 +108,9 @@ internal sealed class ByteReader(byte[] data)
         return span;
     }
 
+    /// <summary>Everything from the current position to the end; used to check the payload hash.</summary>
+    public ReadOnlySpan<byte> RemainingSpan => data.AsSpan(_position);
+
     public int ReadInt32()
     {
         if (Remaining < 4) throw new InvalidDataException("Unexpected end of the model cache.");
@@ -133,7 +138,8 @@ internal sealed class ByteReader(byte[] data)
     public int ReadCount(int max)
     {
         var count = ReadInt32();
-        if (count < 0 || count > max) throw new InvalidDataException("Invalid item count in the model cache.");
+        if (count < 0 || count > max)
+            throw new InvalidDataException($"Invalid item count {count} (limit {max}) at offset {_position} in the model cache.");
         return count;
     }
 
@@ -165,6 +171,9 @@ internal sealed class ModelGraphWriter
     private readonly List<string> _strings = new();
     private readonly Dictionary<ProtodefType, int> _nodeIds =
         new(ReferenceEqualityComparer.Instance);
+
+    // Node tag per id (0 is the "no node" hole), in the same order the reader constructs them.
+    private readonly List<byte> _nodeTags = new();
 
     // 0 is reserved for "no node", so the first real node is 1.
     private int _nextNodeId = 1;
@@ -202,17 +211,30 @@ internal sealed class ModelGraphWriter
             }
         }
 
+        // Explicit node table: the count and one tag per node id. The reader checks that the
+        // nodes it actually builds under this id space carry exactly these tags, so a writer and
+        // a reader that disagree about the traversal order reject the file instead of silently
+        // pointing a history range at an unrelated node.
+        _body.WriteInt32(_nodeTags.Count);
+        foreach (var tag in _nodeTags)
+            _body.WriteByte(tag);
+
         var table = new ByteSink();
         table.WriteInt32(_strings.Count);
         foreach (var value in _strings)
             table.WriteUtf8(value);
 
+        var payload = new ByteSink();
+        payload.WriteBytes(table.WrittenSpan);
+        payload.WriteBytes(_body.WrittenSpan);
+
         var file = new ByteSink();
         file.WriteBytes(ModelBinaryFormat.Magic);
         file.WriteInt32(ModelBinaryFormat.FormatVersion);
+        file.WriteInt32(ModelBinaryFormat.ModelSchemaVersion);
         file.WriteBytes(fingerprint);
-        file.WriteBytes(table.WrittenSpan);
-        file.WriteBytes(_body.WrittenSpan);
+        file.WriteBytes(SHA256.HashData(payload.WrittenSpan));
+        file.WriteBytes(payload.WrittenSpan);
         return file.ToArray();
     }
 
@@ -243,40 +265,51 @@ internal sealed class ModelGraphWriter
 
     private void WriteNode(ProtodefType node)
     {
+        byte tag;
+
         switch (node)
         {
             case ProtodefVoid:
-                _body.WriteByte(ModelTags.Void);
+                tag = ModelTags.Void;
+                _body.WriteByte(tag);
                 break;
             case ProtodefBool:
-                _body.WriteByte(ModelTags.Bool);
+                tag = ModelTags.Bool;
+                _body.WriteByte(tag);
                 break;
             case ProtodefVarInt:
-                _body.WriteByte(ModelTags.VarInt);
+                tag = ModelTags.VarInt;
+                _body.WriteByte(tag);
                 break;
             case ProtodefVarLong:
-                _body.WriteByte(ModelTags.VarLong);
+                tag = ModelTags.VarLong;
+                _body.WriteByte(tag);
                 break;
             case ProtodefString:
-                _body.WriteByte(ModelTags.String);
+                tag = ModelTags.String;
+                _body.WriteByte(tag);
                 break;
             case ProtodefNumericType numeric:
-                _body.WriteByte(ModelTags.Numeric);
+                tag = ModelTags.Numeric;
+                _body.WriteByte(tag);
                 WriteString(numeric.NetName);
                 WriteString(numeric.ProtodefName);
                 _body.WriteByte(numeric.Signed ? (byte)1 : (byte)0);
                 _body.WriteByte((byte)numeric.Order);
                 break;
             case ProtodefCustomType custom:
-                _body.WriteByte(ModelTags.Custom);
+                tag = ModelTags.Custom;
+                _body.WriteByte(tag);
                 WriteString(custom.Name);
                 break;
             case ProtodefPrefixedString prefixed:
-                _body.WriteByte(ModelTags.PrefixedString);
+                tag = ModelTags.PrefixedString;
+                _body.WriteByte(tag);
                 WriteNode(prefixed.CountType);
                 break;
             case ProtodefContainer container:
-                _body.WriteByte(ModelTags.Container);
+                tag = ModelTags.Container;
+                _body.WriteByte(tag);
                 _body.WriteInt32(container.Fields.Count);
                 foreach (var field in container.Fields)
                 {
@@ -287,30 +320,35 @@ internal sealed class ModelGraphWriter
 
                 break;
             case ProtodefArray array:
-                _body.WriteByte(ModelTags.Array);
+                tag = ModelTags.Array;
+                _body.WriteByte(tag);
                 WriteNode(array.Type);
                 _body.WriteByte(array.CountType is null ? (byte)0 : (byte)1);
                 if (array.CountType is not null) WriteNode(array.CountType);
                 WriteCount(array.Count);
                 break;
             case ProtodefBuffer buffer:
-                _body.WriteByte(ModelTags.Buffer);
+                tag = ModelTags.Buffer;
+                _body.WriteByte(tag);
                 _body.WriteByte(buffer.CountType is null ? (byte)0 : (byte)1);
                 if (buffer.CountType is not null) WriteNode(buffer.CountType);
                 WriteCount(buffer.Count);
                 _body.WriteByte(buffer.Rest is null ? (byte)0 : buffer.Rest.Value ? (byte)2 : (byte)1);
                 break;
             case ProtodefCustomSwitch customSwitch:
-                _body.WriteByte(ModelTags.CustomSwitch);
+                tag = ModelTags.CustomSwitch;
+                _body.WriteByte(tag);
                 WriteString(customSwitch.Owner ?? string.Empty);
                 WriteSwitch(customSwitch);
                 break;
             case ProtodefSwitch sw:
-                _body.WriteByte(ModelTags.Switch);
+                tag = ModelTags.Switch;
+                _body.WriteByte(tag);
                 WriteSwitch(sw);
                 break;
             case ProtodefMapper mapper:
-                _body.WriteByte(ModelTags.Mapper);
+                tag = ModelTags.Mapper;
+                _body.WriteByte(tag);
                 WriteNode(mapper.Type);
                 _body.WriteInt32(mapper.Mappings.Count);
                 foreach (var mapping in mapper.Mappings)
@@ -321,7 +359,8 @@ internal sealed class ModelGraphWriter
 
                 break;
             case ProtodefBitField bitField:
-                _body.WriteByte(ModelTags.BitField);
+                tag = ModelTags.BitField;
+                _body.WriteByte(tag);
                 var nodes = new List<ProtodefBitFieldNode>(bitField);
                 _body.WriteInt32(nodes.Count);
                 foreach (var fieldNode in nodes)
@@ -333,7 +372,8 @@ internal sealed class ModelGraphWriter
 
                 break;
             case ProtodefBitFlags bitFlags:
-                _body.WriteByte(ModelTags.BitFlags);
+                tag = ModelTags.BitFlags;
+                _body.WriteByte(tag);
                 WriteString(bitFlags.Type);
                 _body.WriteInt32(bitFlags.Flags.Length);
                 foreach (var flag in bitFlags.Flags)
@@ -358,31 +398,37 @@ internal sealed class ModelGraphWriter
                 _body.WriteInt32(bitFlags.Shift);
                 break;
             case ProtodefOption option:
-                _body.WriteByte(ModelTags.Option);
+                tag = ModelTags.Option;
+                _body.WriteByte(tag);
                 WriteNode(option.Type);
                 break;
             case ProtodefLoop loop:
-                _body.WriteByte(ModelTags.Loop);
+                tag = ModelTags.Loop;
+                _body.WriteByte(tag);
                 WriteString(loop.LoopName);
                 _body.WriteUInt32(loop.EndValue);
                 WriteNode(loop.Type);
                 break;
             case ProtodefTopBitSetTerminatedArray topBitSet:
-                _body.WriteByte(ModelTags.TopBitSetTerminatedArray);
+                tag = ModelTags.TopBitSetTerminatedArray;
+                _body.WriteByte(tag);
                 WriteNode(topBitSet.Type);
                 break;
             case ProtodefRegistryEntryHolder holder:
-                _body.WriteByte(ModelTags.RegistryEntryHolder);
+                tag = ModelTags.RegistryEntryHolder;
+                _body.WriteByte(tag);
                 WriteString(holder.BaseName);
                 WriteField(holder.Otherwise);
                 break;
             case ProtodefRegistryEntryHolderSet holderSet:
-                _body.WriteByte(ModelTags.RegistryEntryHolderSet);
+                tag = ModelTags.RegistryEntryHolderSet;
+                _body.WriteByte(tag);
                 WriteField(holderSet.Base);
                 WriteField(holderSet.Otherwise);
                 break;
             case ProtodefNamespace ns:
-                _body.WriteByte(ModelTags.Namespace);
+                tag = ModelTags.Namespace;
+                _body.WriteByte(tag);
                 _body.WriteInt32(ns.Types.Count);
                 foreach (var (key, child) in ns.Types)
                 {
@@ -392,7 +438,8 @@ internal sealed class ModelGraphWriter
 
                 break;
             case ProtodefProtocol protocol:
-                _body.WriteByte(ModelTags.Protocol);
+                tag = ModelTags.Protocol;
+                _body.WriteByte(tag);
                 _body.WriteInt32(protocol.Types.Count);
                 foreach (var (key, child) in protocol.Types)
                 {
@@ -414,7 +461,9 @@ internal sealed class ModelGraphWriter
         }
 
         // Ids follow the order in which the reader will construct the nodes (children first),
-        // which is why they are assigned after the children have been written.
+        // which is why they are assigned after the children have been written. The tag is
+        // recorded under the same id so the node table can be verified on load.
+        _nodeTags.Add(tag);
         _nodeIds[node] = _nextNodeId++;
     }
 
@@ -480,6 +529,7 @@ internal sealed class ModelGraphReader
     private readonly ByteReader _reader;
     private readonly string[] _strings;
     private readonly List<ProtodefType> _nodes = [];
+    private readonly List<byte> _nodeTags = [];
 
     private ModelGraphReader(ByteReader reader, string[] strings)
     {
@@ -489,7 +539,7 @@ internal sealed class ModelGraphReader
         _nodes.Add(null!);
     }
 
-    public static CachedProtocolModel Read(byte[] file, byte[] fingerprint, ProtocolMap map)
+    public static CachedProtocolModel Read(byte[] file, byte[] fingerprint, ProtocolCatalog map, DataRoot dataRoot)
     {
         var reader = new ByteReader(file);
 
@@ -500,8 +550,19 @@ internal sealed class ModelGraphReader
         if (version != ModelBinaryFormat.FormatVersion)
             throw new InvalidDataException($"Unsupported model cache format {version}.");
 
-        if (!reader.ReadBytes(fingerprint.Length).SequenceEqual(fingerprint))
+        var schemaVersion = reader.ReadInt32();
+        if (schemaVersion != ModelBinaryFormat.ModelSchemaVersion)
+            throw new InvalidDataException($"Unsupported model schema {schemaVersion}.");
+
+        if (!reader.ReadBytes(ModelBinaryFormat.FingerprintLength).SequenceEqual(fingerprint))
             throw new InvalidDataException("Model cache fingerprint does not match the data.");
+
+        // The checksum covers everything after the header, so a single flipped body byte is
+        // caught before any node is constructed or attached to the protocol map.
+        var expectedBodyHash = reader.ReadBytes(ModelBinaryFormat.BodyHashLength);
+        var actualBodyHash = SHA256.HashData(reader.RemainingSpan);
+        if (!expectedBodyHash.SequenceEqual(actualBodyHash))
+            throw new InvalidDataException("Model cache body checksum does not match.");
 
         var stringCount = reader.ReadCount();
         var strings = new string[stringCount];
@@ -509,12 +570,13 @@ internal sealed class ModelGraphReader
             strings[i] = reader.ReadUtf8();
 
         var self = new ModelGraphReader(reader, strings);
-        var groups = ProtocolFileGroups.Enumerate(map);
+        var groups = ProtocolFileGroups.Enumerate(map, dataRoot);
 
         var groupCount = reader.ReadCount(groups.Count);
         if (groupCount != groups.Count)
             throw new InvalidDataException("Model cache lists a different set of protocol files.");
 
+        var protocols = new ProtodefProtocol[groupCount];
         for (var i = 0; i < groupCount; i++)
         {
             var relativePath = self.ReadString();
@@ -524,8 +586,7 @@ internal sealed class ModelGraphReader
             if (self.ReadNode() is not ProtodefProtocol protocol)
                 throw new InvalidDataException("Model cache protocol entry is not a protocol node.");
 
-            foreach (var entry in groups[i].Entries)
-                entry.Protocol = protocol;
+            protocols[i] = protocol;
         }
 
         var nativeCount = reader.ReadCount();
@@ -557,8 +618,32 @@ internal sealed class ModelGraphReader
             histories.Add(key, new TypeHistory { Id = id, Name = name, History = ranges });
         }
 
+        // Explicit node table: count plus one tag per id, in id order. This is what turns a
+        // silent traversal-order divergence into a rejected file: the reader compares the tags
+        // it actually built against the tags the writer said it assigned.
+        // One tag per node is a single byte, so the generic "at least four bytes per item"
+        // bound does not apply here.
+        var tableCount = reader.ReadCount(reader.Remaining);
+        if (tableCount != self._nodeTags.Count)
+            throw new InvalidDataException(
+                $"Model cache node table has {tableCount} entries, but {self._nodeTags.Count} nodes were read.");
+
+        for (var i = 0; i < tableCount; i++)
+        {
+            var expected = reader.ReadByte();
+            if (expected != self._nodeTags[i])
+                throw new InvalidDataException(
+                    $"Model cache node table mismatch at id {i + 1}: expected tag {expected}, built {self._nodeTags[i]}.");
+        }
+
         if (reader.Remaining != 0)
             throw new InvalidDataException("Model cache has trailing bytes.");
+
+        // The whole file has been validated at this point; only now are the parsed trees
+        // attached, so a rejected cache never leaves a half-populated protocol map behind.
+        for (var i = 0; i < groupCount; i++)
+            foreach (var entry in groups[i].Entries)
+                entry.Protocol = protocols[i];
 
         return new CachedProtocolModel(histories, nativeTypes);
     }
@@ -780,6 +865,7 @@ internal sealed class ModelGraphReader
         // Restores Parent/ParentName for this node's direct children; every node does the same,
         // so the whole tree ends up wired like the JSON loader wires it.
         node.OnDeserialized();
+        _nodeTags.Add(tag);
         _nodes.Add(node);
         return node;
     }

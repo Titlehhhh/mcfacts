@@ -1,7 +1,8 @@
-<Solution>
+﻿<Solution>
   <Project Path="src\McFacts.Protodef\McFacts.Protodef.csproj" />
   <Project Path="src\McFacts.MinecraftData\McFacts.MinecraftData.csproj" />
   <Project Path="src\McFacts.ProtoCore\McFacts.ProtoCore.csproj" />
   <Project Path="src\McFacts.Protocol\McFacts.Protocol.csproj" />
   <Project Path="src\McFacts.Cli\McFacts.Cli.csproj" />
+  <Project Path="tests\McFacts.Tests\McFacts.Tests.csproj" />
 </Solution>

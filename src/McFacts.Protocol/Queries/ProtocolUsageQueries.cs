@@ -2,50 +2,22 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using McFacts.Protocol.Repository;
+using MinecraftData;
 using Protodef;
 
 namespace McFacts.Protocol.Queries;
 
 public sealed class ProtocolUsageQueries
 {
-    private static readonly HashSet<string> ShapeKinds = new(StringComparer.Ordinal)
-    {
-        "container",
-        "array",
-        "buffer",
-        "switch",
-        "cus_switch",
-        "mapper",
-        "bitfield",
-        "bitflags",
-        "option",
-        "loop",
-        "topBitSetTerminatedArray",
-        "registryEntryHolder",
-        "registryEntryHolderSet"
-    };
-
-    private static readonly HashSet<string> PrimitiveKinds = new(StringComparer.Ordinal)
-    {
-        "varint", "varlong", "bool", "void", "string", "pstring",
-        "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "f32", "f64",
-        "li8", "lu8", "li16", "lu16", "li32", "lu32", "li64", "lu64", "lf32", "lf64"
-    };
-
     private readonly IProtocolRepository _repository;
     private readonly HashSet<string> _nativeTypes;
-    private readonly HashSet<string> _knownTypes;
-    private readonly Dictionary<string, string> _knownTypeAliases;
+    private readonly KnownTypeResolver _knownTypes;
 
     public ProtocolUsageQueries(IProtocolRepository repository)
     {
         _repository = repository;
         _nativeTypes = repository.GetNativeTypes().ToHashSet(StringComparer.Ordinal);
-        _knownTypes = repository.GetTypes().ToHashSet(StringComparer.Ordinal);
-        _knownTypeAliases = _knownTypes
-            .GroupBy(ShortTypeName, StringComparer.Ordinal)
-            .Where(group => group.Count() == 1)
-            .ToDictionary(group => group.Key, group => group.Single(), StringComparer.Ordinal);
+        _knownTypes = new KnownTypeResolver(repository.GetTypes());
     }
 
     public UsageSummary[] GetUsage(int? top = null, string? targetKind = null)
@@ -92,7 +64,7 @@ public sealed class ProtocolUsageQueries
         var normalized = NormalizeOwnerId(id);
         var owner = GetOwners().FirstOrDefault(candidate => string.Equals(candidate.Id, normalized, StringComparison.Ordinal));
         if (owner is null)
-            throw new KeyNotFoundException($"No packet or type found with id {id}");
+            throw new ProtocolNotFoundException($"No packet or type found with id {id}");
 
         var dependencies = GetUsageRecords()
             .Where(record => string.Equals(record.OwnerId, owner.Id, StringComparison.Ordinal))
@@ -183,12 +155,12 @@ public sealed class ProtocolUsageQueries
                         TargetKind: "packet",
                         TargetPath: sourcePath,
                         TargetLabel: packetName,
-                        VersionRange: RangeLabel(range),
+                        VersionRange: ProtodefTypeFacts.RangeLabel(range),
                         FieldPath: packetName,
                         Case: null));
                 }
 
-                Scan(owner, type.CreatePrimitiveResolvedCopy(), RangeLabel(range), sourcePath, "", records);
+                Scan(owner, type.CreatePrimitiveResolvedCopy(), ProtodefTypeFacts.RangeLabel(range), sourcePath, "", records);
             }
         }
 
@@ -228,41 +200,35 @@ public sealed class ProtocolUsageQueries
         string fieldPath,
         List<UsageRecord> records)
     {
-        var kindName = ProtodefTypeAnalyzer.GetKindName(type);
-        var target = ClassifyTarget(kindName);
-
-        records.Add(new UsageRecord(
-            OwnerId: owner.Id,
-            OwnerKind: owner.Kind,
-            OwnerPath: owner.Path,
-            SourcePath: sourcePath,
-            TargetId: target.Id,
-            TargetKind: target.Kind,
-            TargetPath: target.Path,
-            TargetLabel: target.Label,
-            VersionRange: range,
-            FieldPath: EmptyToNull(fieldPath),
-            Case: TryGetSwitchCase(fieldPath)));
-
-        foreach (var (childKey, child) in type.Children)
+        ProtodefTypeFacts.VisitAll(type, fieldPath, ProtodefTypeFacts.DottedChildPath, (node, path, _) =>
         {
-            var childPath = string.IsNullOrEmpty(fieldPath)
-                ? childKey ?? "_"
-                : fieldPath + "." + (childKey ?? "_");
-            Scan(owner, child, range, sourcePath, childPath, records);
-        }
+            var target = ClassifyTarget(ProtodefTypeFacts.KindName(node));
+
+            records.Add(new UsageRecord(
+                OwnerId: owner.Id,
+                OwnerKind: owner.Kind,
+                OwnerPath: owner.Path,
+                SourcePath: sourcePath,
+                TargetId: target.Id,
+                TargetKind: target.Kind,
+                TargetPath: target.Path,
+                TargetLabel: target.Label,
+                VersionRange: range,
+                FieldPath: ProtodefTypeFacts.EmptyToNull(path),
+                Case: ProtodefTypeFacts.TryGetSwitchCase(path)));
+        });
     }
 
     private UsageTarget ClassifyTarget(string kindName)
     {
-        if (ShapeKinds.Contains(kindName))
+        if (ProtodefTypeFacts.IsShape(kindName))
             return new UsageTarget(ShapeId(kindName), "shape", kindName, kindName);
 
-        if (PrimitiveKinds.Contains(kindName) || _nativeTypes.Contains(kindName))
+        if (ProtodefTypeFacts.IsPrimitive(kindName) || _nativeTypes.Contains(kindName))
             return new UsageTarget(NativeId(kindName), "native", kindName, kindName);
 
-        var resolvedName = ResolveKnownTypeName(kindName);
-        return new UsageTarget(TypeId(resolvedName), "type", resolvedName, ShortTypeName(resolvedName));
+        var resolvedName = _knownTypes.Resolve(kindName);
+        return new UsageTarget(TypeId(resolvedName), "type", resolvedName, ProtodefTypeFacts.ShortTypeName(resolvedName));
     }
 
     private string NormalizeLookupId(string id)
@@ -273,16 +239,16 @@ public sealed class ProtocolUsageQueries
             id.StartsWith("shape:", StringComparison.Ordinal))
             return id;
 
-        if (ShapeKinds.Contains(id))
+        if (ProtodefTypeFacts.IsShape(id))
             return ShapeId(id);
 
-        if (PrimitiveKinds.Contains(id) || _nativeTypes.Contains(id))
+        if (ProtodefTypeFacts.IsPrimitive(id) || _nativeTypes.Contains(id))
             return NativeId(id);
 
         if (LooksLikePacketId(id) && _repository.ContainsPacket(id))
             return PacketId(id);
 
-        return TypeId(ResolveKnownTypeName(id));
+        return TypeId(_knownTypes.Resolve(id));
     }
 
     private string NormalizeOwnerId(string id)
@@ -293,13 +259,7 @@ public sealed class ProtocolUsageQueries
         if (LooksLikePacketId(id) && _repository.ContainsPacket(id))
             return PacketId(id);
 
-        return TypeId(ResolveKnownTypeName(id));
-    }
-
-    private string ResolveKnownTypeName(string typeName)
-    {
-        if (_knownTypes.Contains(typeName)) return typeName;
-        return _knownTypeAliases.TryGetValue(typeName, out var resolved) ? resolved : typeName;
+        return TypeId(_knownTypes.Resolve(id));
     }
 
     private static string? FirstPath(Dictionary<ProtocolRange, ProtodefType?> history) =>
@@ -309,19 +269,6 @@ public sealed class ProtocolUsageQueries
         string.IsNullOrWhiteSpace(targetKind) || string.Equals(value, targetKind, StringComparison.OrdinalIgnoreCase);
 
     private static bool LooksLikePacketId(string id) => id.Count(ch => ch == '.') == 2;
-
-    private static string? TryGetSwitchCase(string path)
-    {
-        if (string.IsNullOrEmpty(path)) return null;
-        var last = path.Split('.').LastOrDefault();
-        return last is "type" or "countType" or "default" or null ? null : last;
-    }
-
-    private static string ShortTypeName(string typeName)
-    {
-        var index = typeName.LastIndexOf('.');
-        return index >= 0 ? typeName[(index + 1)..] : typeName;
-    }
 
     private static int KindOrder(string kind) => kind switch
     {
@@ -340,8 +287,6 @@ public sealed class ProtocolUsageQueries
     private static string TypeId(string typeName) => $"type:{typeName}";
     private static string NativeId(string typeName) => $"native:{typeName}";
     private static string ShapeId(string kindName) => $"shape:{kindName}";
-    private static string? EmptyToNull(string value) => string.IsNullOrEmpty(value) ? null : value;
-    private static string RangeLabel(ProtocolRange range) => range.From == range.To ? range.From.ToString() : $"{range.From}-{range.To}";
 
     private sealed record UsageOwner(
         string Id,

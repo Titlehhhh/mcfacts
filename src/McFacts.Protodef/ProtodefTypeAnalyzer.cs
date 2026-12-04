@@ -1,3 +1,4 @@
+using Protodef.Converters;
 using Protodef.Enumerable;
 using Protodef.Primitive;
 
@@ -30,30 +31,14 @@ public static class ProtodefTypeAnalyzer
             Collect(child, kinds);
     }
 
-    /// <summary>Returns the protodef type identifier string for a given node.</summary>
+    /// <summary>
+    /// Returns the protodef type identifier string for a given node. The names live in
+    /// <see cref="ProtodefTypeNames"/>, the same table the reader and writer use.
+    /// </summary>
     public static string GetKindName(ProtodefType type) => type switch
     {
-        ProtodefVarInt                   => "varint",
-        ProtodefVarLong                  => "varlong",
-        ProtodefBool                     => "bool",
-        ProtodefVoid                     => "void",
-        ProtodefString                   => "string",
-        ProtodefPrefixedString           => "pstring",
-        ProtodefNumericType n            => n.ProtodefName,  // "i8", "u16", "li32", …
-        ProtodefContainer                => "container",
-        ProtodefArray                    => "array",
-        ProtodefBuffer                   => "buffer",
-        ProtodefCustomSwitch             => "cus_switch",
-        ProtodefSwitch                   => "switch",
-        ProtodefMapper                   => "mapper",
-        ProtodefBitField                 => "bitfield",
-        ProtodefBitFlags                 => "bitflags",
-        ProtodefOption                   => "option",
-        ProtodefLoop                     => "loop",
-        ProtodefTopBitSetTerminatedArray => "topBitSetTerminatedArray",
-        ProtodefRegistryEntryHolder      => "registryEntryHolder",
-        ProtodefRegistryEntryHolderSet   => "registryEntryHolderSet",
-        ProtodefCustomType cus           => cus.Name,
-        _                                => throw new InvalidOperationException($"Type {type.GetType()} is not supported.")
+        ProtodefNumericType numeric => numeric.ProtodefName,
+        ProtodefCustomType custom => custom.Name,
+        _ => ProtodefTypeNames.KindNameOf(type)
     };
 }

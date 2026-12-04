@@ -1,6 +1,4 @@
-﻿using System.Text.Json.Serialization;
-
-namespace Protodef;
+﻿namespace Protodef;
 
 public sealed class ProtodefLoop : ProtodefType
 {
@@ -8,13 +6,20 @@ public sealed class ProtodefLoop : ProtodefType
     {
         
     }
-    [JsonIgnore]
+
+    private ProtodefLoop(ProtodefLoop other)
+    {
+        LoopName = other.LoopName;
+        EndValue = other.EndValue;
+        Type = (ProtodefType)other.Type.Clone();
+        Type.Parent = this;
+    }
+
     public string LoopName { get; set; }
     
     private ProtodefType _type;
-    [JsonPropertyName("endVal")] public uint EndValue { get; set; }
+    public uint EndValue { get; set; }
 
-    [JsonPropertyName("type")]
     public ProtodefType Type
     {
         get => _type;
@@ -32,7 +37,7 @@ public sealed class ProtodefLoop : ProtodefType
     public override bool TryReplaceChild(string? key, ProtodefType oldChild, ProtodefType newChild)
     {
         base.TryReplaceChild(key, oldChild, newChild);
-        if (Type == oldChild || key == "type")
+        if (ReferenceEquals(Type, oldChild) || key == "type")
         {
             Type = newChild;
             return true;
@@ -43,27 +48,6 @@ public sealed class ProtodefLoop : ProtodefType
 
     public override object Clone()
     {
-        var owner = new ProtodefLoop
-        {
-            EndValue = EndValue,
-            Type = (ProtodefType)Type.Clone()
-        };
-        owner.Type.Parent = owner;
-        return owner;
-    }
-    
-    public override bool Equals(object? obj)
-    {
-        if (obj is not ProtodefLoop other)
-        {
-            return false;
-        }
-
-        return EndValue == other.EndValue && Type.Equals(other.Type);
-    }
-
-    public override int GetHashCode()
-    {
-        return HashCode.Combine(EndValue, Type.GetHashCode());
+        return new ProtodefLoop(this);
     }
 }

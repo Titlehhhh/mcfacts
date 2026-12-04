@@ -2,6 +2,7 @@ using System.Collections.Generic;
 using System.Linq;
 using McFacts.Protocol.Repository;
 using Protodef;
+using Protodef.Comparers;
 using Protodef.Enumerable;
 
 namespace McFacts.Protocol.Complexity;
@@ -24,6 +25,10 @@ namespace McFacts.Protocol.Complexity;
 ///   1 range + ≤5 primitive fields + no array/switch = 10 + 10 = 20  → tiny ✓
 ///   1 range + 1 option + ≤1 field                   = 10 + 2 + 10 = 22 → tiny ✓
 ///   1 range + any array                              = 10 + N + 15 = 25+ → easy
+/// Easy band upper bound guide (default 35):
+///   1 range + any array + a couple of fields         = 10 + 4 + 15 = 29 → easy ✓
+///   2 ranges + a few fields                          = 20 + 12 = 32    → easy ✓
+///   two ranges with arrays/switches                  = 40+             → medium/heavy
 /// </summary>
 public static class PacketComplexityScorer
 {
@@ -105,7 +110,8 @@ public static class PacketComplexityScorer
                     .Where(d => d.ContainsKey(name))
                     .Select(d => d[name])
                     .ToList();
-                return types.Count > 1 && types.Any(t => !t.Equals(types[0]));
+                return types.Count > 1
+                       && types.Any(t => !ProtodefTypeStructuralComparer.Instance.Equals(t, types[0]));
             });
     }
 

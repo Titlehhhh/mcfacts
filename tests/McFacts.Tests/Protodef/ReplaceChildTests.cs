@@ -1,0 +1,77 @@
+using Protodef;
+using Protodef.Enumerable;
+
+namespace McFacts.Tests;
+
+/// <summary>
+/// <see cref="ProtodefType.TryReplaceChild"/> has to replace the instance it was given, not the
+/// first child that happens to look the same: the identity check is what keeps <c>Parent</c>
+/// pointers and shared nodes intact.
+/// </summary>
+public class ReplaceChildTests
+{
+    private static ProtodefType StructurallyEqualContainer()
+    {
+        return TypeFactory.Parse("""["container", [{"name": "v", "type": "varint"}]]""");
+    }
+
+    [Fact]
+    public void ContainerReplacesTheExactInstanceWhenSiblingsAreStructurallyEqual()
+    {
+        var first = StructurallyEqualContainer();
+        var second = StructurallyEqualContainer();
+        Assert.Equal(first.ToJson(), second.ToJson());
+
+        var parent = TypeFactory.Container(("a", first), ("b", second));
+        var replacement = TypeFactory.Parse("""["container", [{"name": "w", "type": "u8"}]]""");
+
+        Assert.True(parent.TryReplaceChild("missing", second, replacement));
+
+        Assert.Same(first, parent.Fields[0].Type);
+        Assert.Same(replacement, parent.Fields[1].Type);
+    }
+
+    [Fact]
+    public void ContainerDoesNotReplaceAStructurallyEqualButDifferentChild()
+    {
+        var child = StructurallyEqualContainer();
+        var lookalike = StructurallyEqualContainer();
+        var parent = TypeFactory.Container(("a", child));
+
+        var replacement = TypeFactory.Parse("""["container", []]""");
+
+        Assert.False(parent.TryReplaceChild("missing", lookalike, replacement));
+        Assert.Same(child, parent.Fields[0].Type);
+    }
+
+    [Fact]
+    public void SwitchReplacesTheExactInstanceWhenCasesAreStructurallyEqual()
+    {
+        var first = StructurallyEqualContainer();
+        var second = StructurallyEqualContainer();
+        var sw = (ProtodefSwitch)TypeFactory.Parse(
+            """["switch", {"compareTo": "x", "fields": {"one": "varint", "two": "u8"}}]""");
+        sw.Fields!["one"] = first;
+        sw.Fields["two"] = second;
+
+        var replacement = TypeFactory.Parse("""["container", []]""");
+
+        Assert.True(sw.TryReplaceChild("missing", second, replacement));
+
+        Assert.Same(first, sw.Fields["one"]);
+        Assert.Same(replacement, sw.Fields["two"]);
+    }
+
+    [Fact]
+    public void EqualityOperatorNoLongerComparesStructure()
+    {
+        var a = StructurallyEqualContainer();
+        var b = StructurallyEqualContainer();
+
+        Assert.False(a == b);
+        Assert.True(a != b);
+
+        ProtodefType same = a;
+        Assert.True(same == a);
+    }
+}

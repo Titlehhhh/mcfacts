@@ -1,31 +1,35 @@
 ﻿using System.Collections;
-using System.Text.Json;
-using System.Text.Json.Serialization;
-using Protodef.Converters;
+using System.Text.Json.Nodes;
 
 namespace Protodef;
 
-[JsonConverter(typeof(ProtodefTypeConverter))]
-public abstract class ProtodefType : IJsonOnDeserialized, ICloneable
+/// <summary>
+/// A node of the ProtoDef type model. Nodes are identities, not values: two separately built trees
+/// that describe the same wire format are different nodes with different <see cref="Parent"/>
+/// chains. Equality is therefore reference equality (no <c>Equals</c> or <c>==</c> overrides);
+/// structural comparison lives in <see cref="Comparers.ProtodefTypeStructuralComparer"/>.
+/// </summary>
+public abstract class ProtodefType : ICloneable
 {
-    public static readonly JsonSerializerOptions DefaultJsonOptions = new()
-    {
-        Converters = { new ProtodefTypeConverter() },
-        WriteIndented = true
-    };
-
     public virtual string ToJson()
     {
         return ProtodefJsonWriter.ToJson(this);
     }
 
+    /// <summary>
+    /// The same JSON shape as <see cref="ToJson"/>, as a node that callers can embed in a larger
+    /// payload. This is the public door to the writer for the protocol layer.
+    /// </summary>
+    public JsonNode? ToJsonNode()
+    {
+        return ProtodefJsonWriter.ToNode(this);
+    }
 
-    [JsonIgnore] public ProtodefType? Parent { get; set; }
+    public ProtodefType? Parent { get; set; }
 
-    [JsonIgnore] public string? ParentName { get; set; }
+    public string? ParentName { get; set; }
 
 
-    [JsonIgnore]
     public string Path
     {
         get
@@ -82,9 +86,14 @@ public abstract class ProtodefType : IJsonOnDeserialized, ICloneable
         return null;
     }
 
+    /// <summary>
+    /// Replaces <paramref name="oldChild"/> with <paramref name="newChild"/> when it is one of this
+    /// node's children. <paramref name="oldChild"/> is matched by reference: structurally equal
+    /// siblings are different nodes and must not be swapped. <paramref name="key"/> may be null —
+    /// anonymous container fields have no name — in which case only the reference match applies.
+    /// </summary>
     public virtual bool TryReplaceChild(string? key, ProtodefType oldChild, ProtodefType newChild)
     {
-        ArgumentNullException.ThrowIfNull(key);
         ArgumentNullException.ThrowIfNull(oldChild);
         ArgumentNullException.ThrowIfNull(newChild);
         return false;
@@ -92,23 +101,5 @@ public abstract class ProtodefType : IJsonOnDeserialized, ICloneable
 
     protected virtual IEnumerable<KeyValuePair<string?, ProtodefType>> ChildrenImpl => [];
 
-    [JsonIgnore(Condition = JsonIgnoreCondition.Always)]
     public IEnumerable<KeyValuePair<string?, ProtodefType>> Children => ChildrenImpl;
-
-    [JsonIgnore(Condition = JsonIgnoreCondition.Always)]
-    public Guid Id { get; } = Guid.NewGuid();
-
-    public static bool operator ==(ProtodefType? a, ProtodefType? b)
-    {
-        if (a is null && b is null) return true;
-        if (a is null || b is null) return false;
-        if (a.GetType() != b.GetType()) return false;
-
-        return a.Equals(b);
-    }
-
-    public static bool operator !=(ProtodefType? a, ProtodefType? b)
-    {
-        return !(a == b);
-    }
 }

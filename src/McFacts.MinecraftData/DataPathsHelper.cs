@@ -1,4 +1,6 @@
-﻿using System.Collections.Frozen;
+﻿using System.Collections.Concurrent;
+using System.Collections.Frozen;
+using System.IO;
 using System.Text.Json;
 
 namespace MinecraftData;
@@ -10,34 +12,64 @@ public static class DataPathsHelper
     /// </summary>
     private const string DataPathsFileName = "dataPaths.json";
 
-    public static Task<FrozenDictionary<string, VersionData>> GetPCDataPathsAsync()
-    {
-        return Task.FromResult(Read().PC.ToFrozenDictionary());
-    }
+    // A checkout is read at most once per process: the catalogue loader and the entity-type
+    // loader ask for the same mapping, and the model fingerprint hashes the same bytes. Keyed by
+    // the resolved data folder so two checkouts open in one process never share an entry.
+    private static readonly ConcurrentDictionary<string, DataPaths> Parsed = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, byte[]> Bytes = new(StringComparer.Ordinal);
 
-    public static Task<FrozenDictionary<string, VersionData>> GetBedrockDataPathsAsync()
+    /// <summary>
+    /// Reads the PC section of <c>dataPaths.json</c> from the given checkout.
+    /// </summary>
+    /// <remarks>
+    /// The file is a few dozen kilobytes on local disk, the result is memoised for the process,
+    /// and the read runs synchronously into one buffer: the async file and async streaming paths
+    /// cost several tens of milliseconds on their first use in a process, which is pure warm-up
+    /// for a single small file. Deserialization uses source-generated metadata
+    /// (<see cref="MinecraftDataJsonContext"/>) so no reflection-built metadata is paid either.
+    /// </remarks>
+    /// <exception cref="ProtocolDataException">The file is missing, unreadable or has no <c>pc</c> object.</exception>
+    public static FrozenDictionary<string, VersionData> ReadDataPaths(DataRoot dataRoot)
     {
-        return Task.FromResult(Read().Bedrock.ToFrozenDictionary());
+        var paths = Read(dataRoot);
+
+        return paths.PC is null
+            ? throw new ProtocolDataException(
+                $"'{DataPathOf(dataRoot)}' has no 'pc' object.")
+            : paths.PC.ToFrozenDictionary();
     }
 
     /// <summary>
-    /// Reads <c>dataPaths.json</c> from the resolved checkout.
+    /// Reads the Bedrock section of <c>dataPaths.json</c> from the given checkout.
     /// </summary>
-    /// <remarks>
-    /// The file is a few dozen kilobytes on local disk, and a process reads it once, so the read
-    /// runs synchronously into one buffer: the async file and async streaming paths cost several
-    /// tens of milliseconds on their first use in a process, which is pure warm-up for a single
-    /// small file. Deserialization uses source-generated metadata
-    /// (<see cref="MinecraftDataJsonContext"/>) so no reflection-built metadata is paid either.
-    /// </remarks>
-    private static DataPaths Read()
+    /// <exception cref="ProtocolDataException">The file is missing, unreadable or has no <c>bedrock</c> object.</exception>
+    public static FrozenDictionary<string, VersionData> ReadBedrockDataPaths(DataRoot dataRoot)
     {
-        var path = MinecraftPaths.DataPath / DataPathsFileName;
+        var paths = Read(dataRoot);
 
-        var bytes = File.ReadAllBytes(path.Value);
-
-        var deserialized = JsonSerializer.Deserialize(bytes, MinecraftDataJsonContext.Default.DataPaths);
-
-        return deserialized ?? throw new InvalidDataException($"'{path}' did not contain a JSON object.");
+        return paths.Bedrock is null
+            ? throw new ProtocolDataException(
+                $"'{DataPathOf(dataRoot)}' has no 'bedrock' object.")
+            : paths.Bedrock.ToFrozenDictionary();
     }
+
+    /// <summary>
+    /// The raw bytes of <c>dataPaths.json</c>, memoised for the process. The model cache
+    /// fingerprint hashes these bytes, so it reuses the read the catalogue loader already paid
+    /// for instead of touching the file a second time.
+    /// </summary>
+    public static byte[] ReadDataPathsBytes(DataRoot dataRoot) =>
+        Bytes.GetOrAdd(DataPathOf(dataRoot), path => File.ReadAllBytes(path));
+
+    private static string DataPathOf(DataRoot dataRoot) =>
+        (dataRoot.DataPath / DataPathsFileName).Value;
+
+    private static DataPaths Read(DataRoot dataRoot) =>
+        Parsed.GetOrAdd(DataPathOf(dataRoot), path =>
+        {
+            var bytes = Bytes.GetOrAdd(path, candidate => File.ReadAllBytes(candidate));
+
+            return JsonSerializer.Deserialize(bytes, MinecraftDataJsonContext.Default.DataPaths)
+                   ?? throw new ProtocolDataException($"'{path}' did not contain a JSON object.");
+        });
 }

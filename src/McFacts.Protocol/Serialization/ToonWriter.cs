@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace McFacts.Protocol.Serialization;
 
@@ -15,16 +16,16 @@ internal static class ToonWriter
 {
     private static readonly JavaScriptEncoder Encoder = JavaScriptEncoder.Default;
 
-    public static string Encode(JsonElement root)
+    public static string Encode(JsonNode? root)
     {
         var sb = new StringBuilder();
-        switch (root.ValueKind)
+        switch (KindOf(root))
         {
             case JsonValueKind.Object:
-                WriteObject(root, 0, sb);
+                WriteObject((JsonObject)root!, 0, sb);
                 break;
             case JsonValueKind.Array:
-                WriteArrayBody(root, 0, sb, indentAlreadyWritten: true);
+                WriteArrayBody((JsonArray)root!, 0, sb, indentAlreadyWritten: true);
                 break;
             case JsonValueKind.Null:
                 sb.Append("null\n");
@@ -37,23 +38,23 @@ internal static class ToonWriter
         return sb.ToString().TrimEnd('\n');
     }
 
-    private static void WriteObject(JsonElement obj, int indent, StringBuilder sb)
+    private static void WriteObject(JsonObject obj, int indent, StringBuilder sb)
     {
-        foreach (var prop in obj.EnumerateObject())
-            WriteProperty(prop.Name, prop.Value, indent, sb);
+        foreach (var prop in obj)
+            WriteProperty(prop.Key, prop.Value, indent, sb);
     }
 
-    private static void WriteProperty(string key, JsonElement value, int indent, StringBuilder sb)
+    private static void WriteProperty(string key, JsonNode? value, int indent, StringBuilder sb)
     {
         sb.Append(' ', indent).Append(EncodeKey(key));
-        switch (value.ValueKind)
+        switch (KindOf(value))
         {
             case JsonValueKind.Array:
-                WriteArrayBody(value, indent, sb, indentAlreadyWritten: true);
+                WriteArrayBody((JsonArray)value!, indent, sb, indentAlreadyWritten: true);
                 break;
             case JsonValueKind.Object:
                 sb.Append(':').Append('\n');
-                WriteObject(value, indent + 2, sb);
+                WriteObject((JsonObject)value!, indent + 2, sb);
                 break;
             default:
                 sb.Append(": ").Append(FormatScalar(value)).Append('\n');
@@ -61,28 +62,11 @@ internal static class ToonWriter
         }
     }
 
-    private static void WriteValueAfterColon(JsonElement value, int indent, StringBuilder sb)
-    {
-        switch (value.ValueKind)
-        {
-            case JsonValueKind.Object:
-                sb.Append('\n');
-                WriteObject(value, indent + 2, sb);
-                break;
-            case JsonValueKind.Array:
-                WriteArrayBody(value, indent, sb, indentAlreadyWritten: true);
-                break;
-            default:
-                sb.Append(' ').Append(FormatScalar(value)).Append('\n');
-                break;
-        }
-    }
-
     // Writes "[N]...:" and whatever follows it. `indent` is the indentation of the line the header
     // sits on; children are written at indent + 2.
-    private static void WriteArrayBody(JsonElement array, int indent, StringBuilder sb, bool indentAlreadyWritten)
+    private static void WriteArrayBody(JsonArray array, int indent, StringBuilder sb, bool indentAlreadyWritten)
     {
-        var length = array.GetArrayLength();
+        var length = array.Count;
         var fields = TryGetTabularFields(array, out var f) ? f : null;
 
         if (!indentAlreadyWritten)
@@ -115,7 +99,7 @@ internal static class ToonWriter
         {
             sb.Append(' ');
             var first = true;
-            foreach (var item in array.EnumerateArray())
+            foreach (var item in array)
             {
                 if (!first) sb.Append(',');
                 first = false;
@@ -130,7 +114,7 @@ internal static class ToonWriter
 
         if (fields is not null)
         {
-            foreach (var item in array.EnumerateArray())
+            foreach (var item in array)
             {
                 sb.Append(' ', childIndent);
                 var first = true;
@@ -138,7 +122,7 @@ internal static class ToonWriter
                 {
                     if (!first) sb.Append(',');
                     first = false;
-                    sb.Append(FormatScalar(item.GetProperty(field)));
+                    sb.Append(FormatScalar(((JsonObject)item!)[field]));
                 }
 
                 sb.Append('\n');
@@ -147,18 +131,18 @@ internal static class ToonWriter
             return;
         }
 
-        foreach (var item in array.EnumerateArray())
+        foreach (var item in array)
             WriteListItem(item, childIndent, sb);
     }
 
-    private static void WriteListItem(JsonElement item, int indent, StringBuilder sb)
+    private static void WriteListItem(JsonNode? item, int indent, StringBuilder sb)
     {
-        switch (item.ValueKind)
+        switch (KindOf(item))
         {
             case JsonValueKind.Object:
             {
                 var start = sb.Length;
-                WriteObject(item, indent + 2, sb);
+                WriteObject((JsonObject)item!, indent + 2, sb);
                 // Replace the first property's leading indentation with "- ".
                 if (sb.Length > start)
                 {
@@ -175,7 +159,7 @@ internal static class ToonWriter
             }
             case JsonValueKind.Array:
                 sb.Append(' ', indent).Append("- ");
-                WriteArrayBody(item, indent, sb, indentAlreadyWritten: true);
+                WriteArrayBody((JsonArray)item!, indent, sb, indentAlreadyWritten: true);
                 break;
             default:
                 sb.Append(' ', indent).Append("- ").Append(FormatScalar(item)).Append('\n');
@@ -183,30 +167,29 @@ internal static class ToonWriter
         }
     }
 
-    private static bool AllPrimitive(JsonElement array)
+    private static bool AllPrimitive(JsonArray array)
     {
-        foreach (var item in array.EnumerateArray())
-            if (item.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+        foreach (var item in array)
+            if (KindOf(item) is JsonValueKind.Object or JsonValueKind.Array)
                 return false;
         return true;
     }
 
-    private static bool TryGetTabularFields(JsonElement array, out string[] fields)
+    private static bool TryGetTabularFields(JsonArray array, out string[] fields)
     {
         fields = Array.Empty<string>();
-        var length = array.GetArrayLength();
-        if (length == 0) return false;
+        if (array.Count == 0) return false;
 
         string[]? keys = null;
-        foreach (var item in array.EnumerateArray())
+        foreach (var item in array)
         {
-            if (item.ValueKind != JsonValueKind.Object) return false;
+            if (item is not JsonObject obj) return false;
 
             var current = new List<string>();
-            foreach (var prop in item.EnumerateObject())
+            foreach (var prop in obj)
             {
-                if (prop.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array) return false;
-                current.Add(prop.Name);
+                if (KindOf(prop.Value) is JsonValueKind.Object or JsonValueKind.Array) return false;
+                current.Add(prop.Key);
             }
 
             if (current.Count == 0) return false;
@@ -218,15 +201,24 @@ internal static class ToonWriter
         return true;
     }
 
-    private static string FormatScalar(JsonElement value) =>
-        value.ValueKind switch
+    private static JsonValueKind KindOf(JsonNode? node) => node switch
+    {
+        null => JsonValueKind.Null,
+        JsonObject => JsonValueKind.Object,
+        JsonArray => JsonValueKind.Array,
+        JsonValue value => value.GetValueKind(),
+        _ => throw new JsonException($"Unexpected {node.GetType().Name} in a TOON position.")
+    };
+
+    private static string FormatScalar(JsonNode? node) =>
+        KindOf(node) switch
         {
             JsonValueKind.Null => "null",
             JsonValueKind.True => "true",
             JsonValueKind.False => "false",
-            JsonValueKind.Number => value.GetRawText(),
-            JsonValueKind.String => EncodeString(value.GetString()!),
-            _ => throw new JsonException($"Unexpected {value.ValueKind} in a TOON scalar position.")
+            JsonValueKind.Number => node!.ToJsonString(),
+            JsonValueKind.String => EncodeString(((JsonValue)node!).GetValue<string>()),
+            _ => throw new JsonException($"Unexpected {KindOf(node)} in a TOON scalar position.")
         };
 
     private static string EncodeKey(string key) => EncodeString(key);

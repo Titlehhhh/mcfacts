@@ -1,9 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net11.0</TargetFramework>
-    <Nullable>enable</Nullable>
-    <ImplicitUsings>disable</ImplicitUsings>
     <!-- Native AOT for the CLI only: the entry point is the one project that ships as a
          self-contained binary. Libraries stay ordinary IL assemblies, so nothing about
          their build changes; `dotnet build` (no RID) still produces the framework-dependent
@@ -21,22 +18,23 @@
     <PackAsTool>true</PackAsTool>
     <ToolCommandName>mcfacts</ToolCommandName>
     <PackageId>mcfacts</PackageId>
-    <Version>0.1.0-alpha.1</Version>
     <Description>Protocol facts for the Minecraft Java protocol, read from a minecraft-data checkout.</Description>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageOutputPath>$(MSBuildThisFileDirectory)../../artifacts/packages</PackageOutputPath>
   </PropertyGroup>
 
-  <!-- The tool package is a deployment artifact: symbol files are not shipped. Debug builds
-       keep them for local work; Release builds do not generate the tool's own .pdb, and the
-       target below drops any symbol file that a stale publish folder may still contain. -->
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+  <!-- The tool package is a deployment artifact: symbol files are not shipped. Release builds
+       generate no .pdb (see Directory.Build.props) and do not copy symbols into the publish
+       folder, but `PackTool` globs that folder and it is not cleaned between builds: a stale
+       .pdb from an earlier run would still be packed. Drop any symbol file explicitly. -->
   <PropertyGroup Condition="'$(Configuration)' == 'Release'">
-    <DebugType>none</DebugType>
-    <DebugSymbols>false</DebugSymbols>
+    <CopyOutputSymbolsToPublishDirectory>false</CopyOutputSymbolsToPublishDirectory>
   </PropertyGroup>
 
-  <!-- `PackTool` globs the publish folder, which can still hold symbol files from earlier
-       builds (the pack input is not cleaned). Drop them from the package explicitly so a
-       Release package never ships a .pdb, whatever is lying around in bin/. -->
   <Target Name="ExcludeToolSymbolsFromPackage" AfterTargets="PackTool"
           Condition="'$(Configuration)' == 'Release'">
     <ItemGroup>
@@ -51,5 +49,9 @@
 
   <ItemGroup>
     <PackageReference Include="System.CommandLine" Version="3.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="McFacts.Tests" />
   </ItemGroup>
 </Project>

@@ -1,8 +1,6 @@
 ﻿using System.Runtime.Serialization;
 using System.Text.Json;
-using System.Text.Json.Serialization;
 using Protodef;
-using Protodef.Converters;
 
 namespace Protodef;
 
@@ -48,23 +46,18 @@ public class ProtodefProtocol : ProtodefType
     {
          base.TryReplaceChild(key, oldChild, newChild);
         
-         if (key != null && Types.TryGetValue(key, out var t))
+         if (key != null && Types.TryGetValue(key, out var t) && ReferenceEquals(t, oldChild))
          {
-             if (t == oldChild)
-             {
-                 Types[key] = newChild;
-                 return true;
-             }
+             Types[key] = newChild;
+             return true;
          }
-         else
+
+         foreach (var kv in Types)
          {
-             foreach (var kv in Types)
+             if (ReferenceEquals(kv.Value, oldChild))
              {
-                 if (kv.Value == oldChild)
-                 {
-                     Types[kv.Key] = newChild;
-                     return true;
-                 }
+                 Types[kv.Key] = newChild;
+                 return true;
              }
          }
 
@@ -175,7 +168,7 @@ public class ProtodefProtocol : ProtodefType
         }
     }
 
-    public static ProtodefProtocol Deserialize(string json)
+    public static ProtodefProtocol Deserialize(string json, string? sourcePath = null)
     {
         using var doc = JsonDocument.Parse(json);
         var root = doc.RootElement;
@@ -194,7 +187,7 @@ public class ProtodefProtocol : ProtodefType
                 {
                     try
                     {
-                        types[prop.Name] = ProtodefJsonReader.ReadType(prop.Value);
+                        types[prop.Name] = ProtodefJsonReader.ReadType(prop.Value, sourcePath);
                     }
                     catch (Exception e)
                     {
@@ -204,7 +197,7 @@ public class ProtodefProtocol : ProtodefType
             }
             else
             {
-                var namespaceObj = ParseNamespace(item.Value);
+                var namespaceObj = ParseNamespace(item.Value, sourcePath);
                 namespaces[item.Name] = namespaceObj;
             }
         }
@@ -239,7 +232,7 @@ public class ProtodefProtocol : ProtodefType
         }
     }
 
-    private static ProtodefNamespace ParseNamespace(JsonElement element)
+    private static ProtodefNamespace ParseNamespace(JsonElement element, string? sourcePath)
     {
         if (element.ValueKind == JsonValueKind.Object)
         {
@@ -248,11 +241,11 @@ public class ProtodefProtocol : ProtodefType
             {
                 if (item.NameEquals("types"))
                 {
-                    types = ParseTypeDictionary(item.Value);
+                    types = ParseTypeDictionary(item.Value, sourcePath);
                     break;
                 }
 
-                var namespaceObj = ParseNamespace(item.Value);
+                var namespaceObj = ParseNamespace(item.Value, sourcePath);
                 types[item.Name] = namespaceObj;
                 namespaceObj.OnDeserialized();
             }
@@ -263,14 +256,16 @@ public class ProtodefProtocol : ProtodefType
         throw new JsonException("Invalid namespace format.");
     }
 
-    private static Dictionary<string, ProtodefType> ParseTypeDictionary(JsonElement element)
+    private static Dictionary<string, ProtodefType> ParseTypeDictionary(
+        JsonElement element,
+        string? sourcePath)
     {
         if (element.ValueKind != JsonValueKind.Object)
             throw new JsonException("A 'types' section must be an object.");
 
         var types = new Dictionary<string, ProtodefType>();
         foreach (var prop in element.EnumerateObject())
-            types[prop.Name] = ProtodefJsonReader.ReadType(prop.Value);
+            types[prop.Name] = ProtodefJsonReader.ReadType(prop.Value, sourcePath);
         return types;
     }
 

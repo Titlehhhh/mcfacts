@@ -3,9 +3,9 @@
 These instructions apply when developing `mcfacts` itself — the CLI that reports protocol
 facts read from a `minecraft-data` checkout.
 
-Keep documentation and code comments self-contained: do not reference local workspaces,
-private planning notes, sibling checkout paths, or personal automation. Public docs may
-mention McProtoNet only as the target library/ecosystem.
+Keep documentation self-contained: do not reference local workspaces, private planning
+notes, sibling checkout paths, or personal automation. Public docs may mention McProtoNet
+only as the target library/ecosystem.
 
 ## Read order
 
@@ -59,6 +59,32 @@ consumers of those facts.
   a demonstrated gap.
 - Preserve clean stdout for the CLI; diagnostics belong on stderr.
 - Preserve both JSON and TOON output paths.
+
+## Code style
+
+The rules below come from the owner's `MinecraftBot` repository and apply to every
+project here. The existing code predates them; a dedicated cleanup pass is separate, but
+new code and every file touched by a change follow them now.
+
+- **No comments.** No `//`, no `///`, no block comments, no XML docs. A comment is a
+  signal that the code needs a better name or a smaller method, not an explanation. If a
+  decision needs prose, it belongs in `README.md`, `AI_CONTEXT.md` or this file.
+- **One type per file.** File and folder follow meaning, not history.
+- **Minimal diff.** Change only what the task needs; do not polish neighbouring code.
+  Moving code must not change behaviour.
+- **At most two levels of nesting** (`if`/`for`/`while`/`try`/`switch`) in a method. A
+  third level becomes a named method.
+- **Early return instead of `else`** after `return`, `throw` or `continue`.
+- **Name the condition** when it has more than two parts, then branch on the name.
+- **One step per line.** No `Foo(Bar(Baz(x)))`, no lambdas spanning three lines inside a
+  call, no magic numbers in arguments. A named local before the call is the default shape.
+- **One declaration per statement.** No `int a = 1, b = 2;`.
+- **Methods up to about 40 lines and up to 5 parameters.** More means split by steps or
+  group parameters into a `record`.
+- **No magic strings.** Repeated literals become named constants; a string that acts as a
+  closed set of values (option kinds, formats, directions, states) becomes an `enum`.
+- **Readability edits never change behaviour**: same thresholds, same order, same output,
+  same log and JSON shape.
 
 ## Verification
 

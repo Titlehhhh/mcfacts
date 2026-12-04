@@ -4,6 +4,7 @@ using System.Linq;
 using McFacts.Protocol.Complexity;
 using McFacts.Protocol.Repository;
 using McFacts.Protocol.Serialization;
+using MinecraftData;
 using Protodef;
 
 namespace McFacts.Protocol.Queries;
@@ -21,13 +22,13 @@ public sealed class ProtocolQueryService
         _thresholds = thresholds ?? new ComplexityThresholds();
     }
 
-    public IReadOnlyDictionary<string, string[]> GetPackets(string? filter = null, string? tier = null)
+    public IReadOnlyDictionary<string, string[]> GetPackets(string? filter = null)
     {
         var packets = _repository.GetPackets()
             .ToDictionary(
                 kv => kv.Key,
                 kv => kv.Value
-                    .Where(p => MatchesFilter($"{kv.Key}.{p.Key}", filter) && MatchesTier(p.Value.History, tier))
+                    .Where(p => MatchesFilter($"{kv.Key}.{p.Key}", filter))
                     .Select(p => p.Key)
                     .OrderBy(name => name, StringComparer.Ordinal)
                     .ToArray());
@@ -35,13 +36,6 @@ public sealed class ProtocolQueryService
         return packets
             .Where(kv => kv.Value.Length > 0)
             .ToDictionary(kv => kv.Key, kv => kv.Value);
-    }
-
-    private bool MatchesTier(Dictionary<ProtocolRange, ProtodefType?> history, string? tier)
-    {
-        if (string.IsNullOrWhiteSpace(tier)) return true;
-        var score = PacketComplexityScorer.Compute(history);
-        return _thresholds.Classify(score).ToLabel() == tier;
     }
 
     public string[] GetTypes(string? filter = null)
@@ -99,10 +93,7 @@ public sealed class ProtocolQueryService
         return new SchemaResult(
             Id: id,
             Name: packet.Name,
-            Format: format,
             Schema: ProtocolSchemaSerializer.Serialize(json, format),
-            Json: ProtocolSchemaSerializer.Serialize(json, OutputFormat.Json),
-            Toon: ProtocolSchemaSerializer.Serialize(json, OutputFormat.Toon),
             ComplexityScore: score,
             Tier: _thresholds.Classify(score).ToLabel());
     }
@@ -117,10 +108,7 @@ public sealed class ProtocolQueryService
         return new SchemaResult(
             Id: id,
             Name: type.Name,
-            Format: format,
             Schema: ProtocolSchemaSerializer.Serialize(json, format),
-            Json: ProtocolSchemaSerializer.Serialize(json, OutputFormat.Json),
-            Toon: ProtocolSchemaSerializer.Serialize(json, OutputFormat.Toon),
             ComplexityScore: score,
             Tier: _thresholds.Classify(score).ToLabel());
     }
@@ -154,17 +142,11 @@ public sealed class ProtocolQueryService
                 .ToArray());
     }
 
-    /// <summary>Loaded protocol numbers with the Minecraft releases that speak them.</summary>
-    public ProtocolVersionsResult GetVersions() =>
-        ProtocolCatalogQueryService.BuildVersions(
-            _repository.GetVersions(),
-            _repository.GetSupportedProtocols());
-
     public PacketIdMapResult GetPacketIdMap(int protocolVersion, string? ns = null, string? direction = null)
     {
         var supported = _repository.GetSupportedProtocols();
         if (!supported.Contains(protocolVersion))
-            throw new ArgumentException(
+            throw new ProtocolNotFoundException(
                 $"Protocol version {protocolVersion} is outside the supported range {supported}.");
 
         var entries = new List<PacketIdMapEntry>();
@@ -420,10 +402,7 @@ public sealed class ProtocolQueryService
 public sealed record SchemaResult(
     string Id,
     string Name,
-    OutputFormat Format,
     string Schema,
-    string Json,
-    string Toon,
     int ComplexityScore,
     string Tier);
 

@@ -1,14 +1,12 @@
-﻿using System.Text.Json.Serialization;
-
-namespace Protodef;
+﻿namespace Protodef;
 
 public sealed class ProtodefBitFieldNode : ICloneable
 {
-    [JsonPropertyName("name")] public string Name { get; set; }
+    public string Name { get; set; }
 
-    [JsonPropertyName("size")] public int Size { get; set; }
+    public int Size { get; set; }
 
-    [JsonPropertyName("signed")] public bool Signed { get; set; }
+    public bool Signed { get; set; }
 
     public object Clone()
     {

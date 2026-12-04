@@ -24,8 +24,9 @@ The `minecraft-data` checkout is resolved at run time by `McFacts.MinecraftData`
 3. otherwise the command fails with a load error naming both options.
 
 Nothing about the checkout is compiled in: there is no generated constants file and no
-build-time data copy. `MinecraftPaths.UseDataRoot` is called once by the CLI before any
-loading happens.
+build-time data copy. `DataRoot.Resolve` is the only place that knows the rules (argument
+before environment variable, absolute path, `data/` must exist), the CLI calls it once before
+any loading happens, and every loader takes the resolved `DataRoot` as a parameter.
 
 ## Protocol data flow
 
@@ -51,7 +52,7 @@ primitive/custom types.
 
 `ProtocolModelCache` (`data build-cache`) writes the whole model — every unique in-range
 `protocol.json` tree plus the type histories that point into it — into
-`<checkout root>/.mcfacts/`, and `ProtocolDataLoader.LoadRepositoryAsync` reads it back when the
+`<checkout root>/.mcfacts/`, and `ProtocolDataLoader.LoadRepository` reads it back when the
 fingerprint of the data matches. The cache is optional: without it the model is built exactly as
 described above.
 
@@ -83,31 +84,13 @@ dotnet run --project src/McFacts.Cli -- chunks --kind type --filter command_node
 
 After `dotnet pack` and `dotnet tool install`, the same commands are `mcfacts <command> ...`.
 
-## Current CLI commands
+## CLI commands
 
-```text
-packets [--filter text] [--format json|toon]
-types [--filter text] [--format json|toon]
-native-types [--format json|toon]
-types-by-kind [--format json|toon]
-usage [--top N] [--kind packet|type|shape|native] [--format json|toon]
-users <packet|type|native|shape-id> [--format json|toon]
-deps <packet|type-id> [--format json|toon]
-packet <packet-id> [--format json|toon]
-type <type-id> [--format json|toon]
-composition <packet-id> [--format json|toon]
-ids <packet-id> [--format json|toon]
-ids --pv <N> [--ns namespace] [--direction toClient|toServer] [--format json|toon]
-chunks [--kind all|packet|type] [--filter text] [--max-chars N] [--format json|toon]
-stats [--format json|toon]
-versions [--format json|toon]
-entity-types [--pv N] [--filter text] [--format json|toon]
-order [--format json|toon]
-graph [--ns play] [--direction toClient] [--include-types false] [--format json|toon]
-data build-cache [--format json|toon]
-```
+The canonical command list is `mcfacts --help`; `README.md` carries a one-line-per-command
+overview. There is no second list here to drift from it.
 
-Every command accepts `--data <checkout root>` (see "Where the data lives").
+Every command accepts `--data <checkout root>` (see "Where the data lives") and
+`--format json|toon`.
 
 Exit codes:
 
@@ -116,9 +99,17 @@ Exit codes:
 1 unexpected error
 2 invalid args
 3 not found
-4 load error
-5 invalid format
+4 data load error
+5 data validation failed
 ```
+
+An invalid option value (`--format`, `--kind`, `--pv`, `--top`, `--max-chars`) and a missing
+argument are invalid args (`2`): the CLI validates the request, including `--format`, in
+`CommandContext` before it loads anything. `--version` always exits 0.
+
+The data-integrity validator (`validate`) reports its problems on stderr and exits 5; a
+missing packet, type or protocol version exits 3; anything raised by an internal invariant is
+unexpected and exits 1.
 
 ## Known design boundaries
 

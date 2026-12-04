@@ -1,12 +1,12 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Linq;
 using System.Threading;
 using Humanizer;
 using ProtoCore;
 using Protodef;
+using Protodef.Comparers;
 
 namespace McFacts.Protocol.Repository;
 
@@ -18,7 +18,7 @@ public static class HistoryBuilder
     /// The key is the type path, or the merged path when several paths differ only by case
     /// (mirrors the previous eager deduplication).
     /// </summary>
-    public static IReadOnlyDictionary<string, TypeHistory> Build(ProtocolMap map)
+    public static IReadOnlyDictionary<string, TypeHistory> Build(ProtocolCatalog map)
     {
         return new LazyTypeHistories(map);
     }
@@ -31,12 +31,12 @@ public static class HistoryBuilder
     /// </summary>
     private sealed class LazyTypeHistories : IReadOnlyDictionary<string, TypeHistory>
     {
-        private readonly ProtocolMap _map;
+        private readonly ProtocolCatalog _map;
         private readonly Lazy<Dictionary<string, string[]>> _groups;
         private readonly ConcurrentDictionary<string, Lazy<TypeHistory>> _cache =
             new(StringComparer.Ordinal);
 
-        public LazyTypeHistories(ProtocolMap map)
+        public LazyTypeHistories(ProtocolCatalog map)
         {
             _map = map;
             _groups = new Lazy<Dictionary<string, string[]>>(
@@ -44,10 +44,10 @@ public static class HistoryBuilder
                 LazyThreadSafetyMode.ExecutionAndPublication);
         }
 
-        private static Dictionary<string, string[]> BuildGroups(ProtocolMap map)
+        private static Dictionary<string, string[]> BuildGroups(ProtocolCatalog map)
         {
             // Same collection and order the eager Build used (GetAllTypes returns a
-            // case-sensitive HashSet snapshot), grouped case-insensitively like RemoveDuplicates.
+            // case-sensitive HashSet snapshot), grouped case-insensitively.
             var grouped = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
             var order = new List<string>();
 
@@ -67,8 +67,8 @@ public static class HistoryBuilder
             {
                 var paths = grouped[first];
                 // MergeTypeHistories leaves a single history untouched and otherwise replaces
-                // the id with a Pascalized copy of the first path.
-                var key = paths.Count == 1 ? paths[0] : paths[0].Pascalize();
+                // the id with a canonical copy of the first path.
+                var key = TypeKey.GroupKey(paths[0], paths.Count);
                 groups.Add(key, paths.ToArray());
             }
 
@@ -124,29 +124,12 @@ public static class HistoryBuilder
         System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
     }
 
-    private static IEnumerable<TypeHistory> RemoveDuplicates(IEnumerable<TypeHistory> histories)
-    {
-        return histories
-            .GroupBy(x => x.Id, StringComparer.OrdinalIgnoreCase)
-            .Select(x => MergeTypeHistories(x.ToArray()));
-    }
-
-    private static TypeHistory BuildHistory(ProtocolMap map, string path)
+    private static TypeHistory BuildHistory(ProtocolCatalog map, string path)
     {
         
         var name = NameFromPath(path).Pascalize();
         var resolved = ResolveType(map, path).ToArray();
 
-        if (path.Contains("MovementFlags"))
-        {
-            var dict = resolved.ToDictionary();
-            var v768 = dict[768]!;
-            var v769 = dict[769]!;
-            
-            var gg = v768.Equals(v769);
-            //Debugger.Break();
-        }
-        
         return new TypeHistory
         {
             Id = path,
@@ -209,7 +192,7 @@ public static class HistoryBuilder
 
         return new TypeHistory
         {
-            Id = a.Id.Pascalize(),
+            Id = TypeKey.Canonicalize(a.Id),
             Name = name,
             History = collapsed
         };
@@ -251,11 +234,11 @@ public static class HistoryBuilder
     {
         if (a is null && b is null) return true;
         if (a is null || b is null) return false;
-        return a.Equals(b);
+        return ProtodefTypeStructuralComparer.Instance.Equals(a, b);
     }
 
     private static IEnumerable<KeyValuePair<int, ProtodefType?>> ResolveType(
-        ProtocolMap map,
+        ProtocolCatalog map,
         string path)
     {
         return
@@ -264,7 +247,7 @@ public static class HistoryBuilder
             select new KeyValuePair<int, ProtodefType?>(item.Key, type);
     }
 
-    private static string[] GetAllTypes(ProtocolMap map)
+    private static string[] GetAllTypes(ProtocolCatalog map)
     {
         return map.Protocols.Values
             .Select(x =>
@@ -276,7 +259,7 @@ public static class HistoryBuilder
             .ToArray();
     }
 
-    public static string[] GetNativeTypeNames(ProtocolMap map)
+    public static string[] GetNativeTypeNames(ProtocolCatalog map)
     {
         return map.Protocols.Values
             .SelectMany(x =>
@@ -294,14 +277,5 @@ public static class HistoryBuilder
         if (strings.Length > 1) return strings[^1];
 
         return strings[0];
-    }
-
-    private static string PascalizePath(string path)
-    {
-        var strings = path.Split('.', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-
-        var last = strings[^1].Pascalize();
-        strings[^1] = last;
-        return string.Join('.', strings);
     }
 }

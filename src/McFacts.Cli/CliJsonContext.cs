@@ -11,7 +11,7 @@ namespace McFacts.Cli;
 /// <summary>
 /// Source-generated metadata for every payload the CLI prints. The CLI no longer resolves
 /// serializer metadata through reflection, so each command passes the generated type info for
-/// its own result type to <see cref="CliCommands.Write{T}"/>.
+/// its own result type to <see cref="CommandContext.Write{T}"/>.
 /// </summary>
 [JsonSerializable(typeof(IReadOnlyDictionary<string, string[]>), TypeInfoPropertyName = "StringArrayMap")]
 [JsonSerializable(typeof(string[]), TypeInfoPropertyName = "StringArray")]

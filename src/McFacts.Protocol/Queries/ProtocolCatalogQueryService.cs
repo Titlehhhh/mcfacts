@@ -21,7 +21,7 @@ public sealed class ProtocolCatalogQueryService
     }
 
     /// <summary>
-    /// Same payload as <see cref="ProtocolQueryService.GetVersions"/>, read from the catalogue.
+    /// The <c>versions</c> payload, read from the catalogue.
     /// </summary>
     public ProtocolVersionsResult GetVersions() =>
         BuildVersions(

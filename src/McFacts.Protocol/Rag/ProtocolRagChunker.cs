@@ -13,23 +13,6 @@ namespace McFacts.Protocol.Rag;
 
 public sealed partial class ProtocolRagChunker
 {
-    private static readonly HashSet<string> StructuralKinds = new(StringComparer.Ordinal)
-    {
-        "container",
-        "array",
-        "buffer",
-        "switch",
-        "cus_switch",
-        "mapper",
-        "bitfield",
-        "bitflags",
-        "option",
-        "loop",
-        "topBitSetTerminatedArray",
-        "registryEntryHolder",
-        "registryEntryHolderSet"
-    };
-
     private readonly IProtocolRepository _repository;
     private readonly ComplexityThresholds _thresholds;
     private readonly ProtocolRagChunkOptions _options;
@@ -122,11 +105,11 @@ public sealed partial class ProtocolRagChunker
             ownerKinds,
             categories,
             hints,
-            $"{ownerKind} {ownerId} name={displayName} tier={tier} ranges={string.Join(", ", history.Keys.Select(RangeLabel))}"));
+            $"{ownerKind} {ownerId} name={displayName} tier={tier} ranges={string.Join(", ", history.Keys.Select(ProtodefTypeFacts.RangeLabel))}"));
 
         foreach (var (range, rawType) in history.OrderBy(x => x.Key.From).ThenBy(x => x.Key.To))
         {
-            var rangeLabel = RangeLabel(range);
+            var rangeLabel = ProtodefTypeFacts.RangeLabel(range);
             if (rawType is null)
             {
                 chunks.Add(MakeChunk(
@@ -161,7 +144,7 @@ public sealed partial class ProtocolRagChunker
                 $"range {rangeLabel} root={DescribeType(type)} topFields={string.Join(", ", topFields.Select(f => f.Name))}"));
 
             AddFieldBatches(chunks, ownerKind, ownerId, rangeLabel, topFields, categories, hints);
-            VisitNode(chunks, ownerKind, ownerId, rangeLabel, type, $"range/{rangeLabel}", categories, hints, depth: 0);
+            VisitNode(chunks, ownerKind, ownerId, rangeLabel, type, $"range/{rangeLabel}", categories, hints);
         }
 
         return chunks
@@ -207,43 +190,46 @@ public sealed partial class ProtocolRagChunker
         ProtodefType type,
         string path,
         string[] ownerCategories,
-        string[] ownerHints,
-        int depth)
+        string[] ownerHints)
     {
-        if (depth > 128) return;
+        // The walk is the shared one; owners only differ in what they record at each node.
+        ProtodefTypeFacts.VisitAll(
+            type,
+            path,
+            SlashChildPath,
+            (node, nodePath, _) =>
+            {
+                var kind = ProtodefTypeFacts.KindName(node);
+                var fields = StableUnique(CollectFields(node));
+                var kinds = StableUnique(CollectKinds(node));
+                var categories = ProtodefTypeFacts.IsShape(kind)
+                    ? StableUnique([.. ownerCategories, $"has-{kind}"])
+                    : ownerCategories;
 
-        var kind = ProtodefTypeAnalyzer.GetKindName(type);
-        var fields = StableUnique(CollectFields(type));
-        var kinds = StableUnique(CollectKinds(type));
-        var categories = StructuralKinds.Contains(kind)
-            ? StableUnique([.. ownerCategories, $"has-{kind}"])
-            : ownerCategories;
+                if (ShouldEmitNode(node, nodePath))
+                {
+                    chunks.Add(MakeChunk(
+                        ownerKind,
+                        ownerId,
+                        ChunkKind(kind),
+                        nodePath,
+                        rangeLabel,
+                        fields,
+                        kinds,
+                        categories,
+                        ownerHints,
+                        DescribeType(node)));
+                }
 
-        if (ShouldEmitNode(type, path))
-        {
-            chunks.Add(MakeChunk(
-                ownerKind,
-                ownerId,
-                ChunkKind(kind),
-                path,
-                rangeLabel,
-                fields,
-                kinds,
-                categories,
-                ownerHints,
-                DescribeType(type)));
-        }
-
-        AddCaseBatches(chunks, ownerKind, ownerId, rangeLabel, type, path, categories, ownerHints);
-
-        foreach (var (childKey, child) in type.Children)
-        {
-            var childPath = string.IsNullOrWhiteSpace(childKey)
-                ? $"{path}/_"
-                : $"{path}/{EscapePathPart(childKey)}";
-            VisitNode(chunks, ownerKind, ownerId, rangeLabel, child, childPath, ownerCategories, ownerHints, depth + 1);
-        }
+                AddCaseBatches(chunks, ownerKind, ownerId, rangeLabel, node, nodePath, categories, ownerHints);
+            },
+            maxDepth: 128);
     }
+
+    private static string SlashChildPath(string path, string? childKey) =>
+        string.IsNullOrWhiteSpace(childKey)
+            ? $"{path}/_"
+            : $"{path}/{EscapePathPart(childKey)}";
 
     private void AddCaseBatches(
         List<ProtocolRagChunk> chunks,
@@ -365,8 +351,8 @@ public sealed partial class ProtocolRagChunker
     private static bool ShouldEmitNode(ProtodefType type, string path)
     {
         if (path.EndsWith("/type", StringComparison.Ordinal)) return true;
-        var kind = ProtodefTypeAnalyzer.GetKindName(type);
-        return StructuralKinds.Contains(kind);
+        var kind = ProtodefTypeFacts.KindName(type);
+        return ProtodefTypeFacts.IsShape(kind);
     }
 
     private static string ChunkKind(string kind) => kind switch
@@ -393,25 +379,25 @@ public sealed partial class ProtocolRagChunker
 
     private static string DescribeType(ProtodefType type)
     {
-        var kind = ProtodefTypeAnalyzer.GetKindName(type);
+        var kind = ProtodefTypeFacts.KindName(type);
         return type switch
         {
             ProtodefContainer container =>
-                $"container fields={string.Join(", ", container.Fields.Select(f => $"{f.Name}:{ProtodefTypeAnalyzer.GetKindName(f.Type)}"))}",
+                $"container fields={string.Join(", ", container.Fields.Select(f => $"{f.Name}:{ProtodefTypeFacts.KindName(f.Type)}"))}",
             ProtodefSwitch sw =>
                 $"switch compareTo={sw.CompareTo} cases={DescribeCases(sw.Fields?.Keys)} default={sw.Default is not null}",
             ProtodefMapper mapper =>
-                $"mapper type={ProtodefTypeAnalyzer.GetKindName(mapper.Type)} cases={DescribeCases(mapper.Mappings.Select(kv => $"{kv.Key}->{kv.Value}"))}",
+                $"mapper type={ProtodefTypeFacts.KindName(mapper.Type)} cases={DescribeCases(mapper.Mappings.Select(kv => $"{kv.Key}->{kv.Value}"))}",
             ProtodefArray array =>
-                $"array countType={DescribeNullable(array.CountType)} count={array.Count} item={ProtodefTypeAnalyzer.GetKindName(array.Type)}",
+                $"array countType={DescribeNullable(array.CountType)} count={array.Count} item={ProtodefTypeFacts.KindName(array.Type)}",
             ProtodefOption option =>
-                $"option type={ProtodefTypeAnalyzer.GetKindName(option.Type)}",
+                $"option type={ProtodefTypeFacts.KindName(option.Type)}",
             ProtodefBuffer buffer =>
                 $"buffer countType={DescribeNullable(buffer.CountType)} count={buffer.Count} rest={buffer.Rest}",
             ProtodefBitField bitField =>
                 $"bitfield fields={string.Join(", ", bitField.Select(x => $"{x.Name}:{x.Size}:{(x.Signed ? "signed" : "unsigned")}"))}",
             ProtodefLoop loop =>
-                $"loop endVal={loop.EndValue} type={ProtodefTypeAnalyzer.GetKindName(loop.Type)}",
+                $"loop endVal={loop.EndValue} type={ProtodefTypeFacts.KindName(loop.Type)}",
             _ => kind
         };
     }
@@ -424,7 +410,7 @@ public sealed partial class ProtocolRagChunker
     }
 
     private static string DescribeNullable(ProtodefType? type) =>
-        type is null ? "null" : ProtodefTypeAnalyzer.GetKindName(type);
+        type is null ? "null" : ProtodefTypeFacts.KindName(type);
 
     private static IEnumerable<string> CollectFields(ProtodefType type)
     {
@@ -440,7 +426,7 @@ public sealed partial class ProtocolRagChunker
 
     private static IEnumerable<string> CollectKinds(ProtodefType type)
     {
-        yield return ProtodefTypeAnalyzer.GetKindName(type);
+        yield return ProtodefTypeFacts.KindName(type);
         foreach (var (_, child) in type.Children)
         foreach (var kind in CollectKinds(child))
             yield return kind;
@@ -452,7 +438,7 @@ public sealed partial class ProtocolRagChunker
         string[] kinds)
     {
         var categories = new List<string>();
-        if (fields.Length <= 2 && !kinds.Any(StructuralKinds.Contains))
+        if (fields.Length <= 2 && !kinds.Any(ProtodefTypeFacts.IsShape))
             categories.Add("flat");
         else
             categories.Add("nested");
@@ -460,7 +446,7 @@ public sealed partial class ProtocolRagChunker
         if (history.Count > 1 || history.Any(x => x.Value is null))
             categories.Add("version-gated");
 
-        foreach (var kind in kinds.Where(StructuralKinds.Contains).Distinct(StringComparer.Ordinal))
+        foreach (var kind in kinds.Where(ProtodefTypeFacts.IsShape).Distinct(StringComparer.Ordinal))
             categories.Add($"has-{kind}");
 
         if (kinds.Any(kind => kind.Contains("nbt", StringComparison.OrdinalIgnoreCase)))
@@ -516,9 +502,6 @@ public sealed partial class ProtocolRagChunker
 
     private static string EscapePathPart(string value) =>
         value.Replace("/", "~1", StringComparison.Ordinal).Replace("#", "~0", StringComparison.Ordinal);
-
-    private static string RangeLabel(ProtocolRange range) =>
-        range.From == range.To ? range.From.ToString() : $"{range.From}-{range.To}";
 
     [GeneratedRegex(@"\s+")]
     private static partial Regex Whitespace();

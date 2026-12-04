@@ -12,35 +12,11 @@ namespace McFacts.Protocol.Graph;
 
 public sealed class ProtocolGraphBuilder
 {
-    private static readonly HashSet<string> ShapeKinds = new(StringComparer.Ordinal)
-    {
-        "container",
-        "array",
-        "buffer",
-        "switch",
-        "cus_switch",
-        "mapper",
-        "bitfield",
-        "bitflags",
-        "option",
-        "loop",
-        "topBitSetTerminatedArray",
-        "registryEntryHolder",
-        "registryEntryHolderSet"
-    };
-
-    private static readonly HashSet<string> PrimitiveKinds = new(StringComparer.Ordinal)
-    {
-        "varint", "varlong", "bool", "void", "string", "pstring",
-        "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "f32", "f64",
-        "li8", "lu8", "li16", "lu16", "li32", "lu32", "li64", "lu64", "lf32", "lf64"
-    };
-
     private readonly IProtocolRepository _repository;
     private readonly ComplexityThresholds _thresholds;
     private readonly HashSet<string> _nativeTypes;
     private readonly HashSet<string> _knownTypes;
-    private readonly Dictionary<string, string> _knownTypeAliases;
+    private readonly KnownTypeResolver _knownTypeResolver;
     private readonly Dictionary<string, ProtocolGraphNode> _nodes = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ProtocolGraphEdge> _edges = new(StringComparer.Ordinal);
     private readonly Dictionary<string, HashSet<string>> _namedTypePacketRefs = new(StringComparer.Ordinal);
@@ -54,17 +30,24 @@ public sealed class ProtocolGraphBuilder
         _thresholds = thresholds ?? new ComplexityThresholds();
         _nativeTypes = repository.GetNativeTypes().ToHashSet(StringComparer.Ordinal);
         _knownTypes = repository.GetTypes().ToHashSet(StringComparer.Ordinal);
-        _knownTypeAliases = _knownTypes
-            .GroupBy(ShortTypeName, StringComparer.Ordinal)
-            .Where(g => g.Count() == 1)
-            .ToDictionary(g => g.Key, g => g.Single(), StringComparer.Ordinal);
+        _knownTypeResolver = new KnownTypeResolver(_knownTypes);
     }
 
     public ProtocolGraph Build(string? ns = null, string? direction = null, bool includeTypeDefinitions = true)
     {
+        // Build() is a query over immutable data: it has to answer the same thing every time it is
+        // called. The accumulated node/edge/stat collections are instance state, so they are reset
+        // here instead of being merged into the previous build.
+        _nodes.Clear();
+        _edges.Clear();
+        _namedTypePacketRefs.Clear();
+        _shapeRefs.Clear();
+        _packetsByTier.Clear();
+        _nodeRanges.Clear();
+
         foreach (var (packetNamespace, packets) in _repository.GetPackets().OrderBy(x => x.Key, StringComparer.Ordinal))
         {
-            if (!MatchesNamespace(packetNamespace, ns, direction)) continue;
+            if (!ProtodefTypeFacts.MatchesNamespace(packetNamespace, ns, direction)) continue;
 
             foreach (var (packetName, packet) in packets.OrderBy(x => x.Key, StringComparer.Ordinal))
                 AddPacket(packetNamespace, packetName, packet);
@@ -133,13 +116,13 @@ public sealed class ProtocolGraphBuilder
             Tier: tier,
             Namespace: parts.ElementAtOrDefault(0),
             Direction: parts.ElementAtOrDefault(1),
-            VersionRanges: packet.History.Keys.Select(RangeLabel).ToArray()));
+            VersionRanges: packet.History.Keys.Select(ProtodefTypeFacts.RangeLabel).ToArray()));
 
         foreach (var (range, type) in packet.History)
         {
-            AddRange(id, RangeLabel(range));
+            AddRange(id, ProtodefTypeFacts.RangeLabel(range));
             if (type is null) continue;
-            ScanTree(id, type.CreatePrimitiveResolvedCopy(), packetSourceId: id, range: RangeLabel(range), path: "");
+            ScanTree(id, type.CreatePrimitiveResolvedCopy(), packetSourceId: id, range: ProtodefTypeFacts.RangeLabel(range), path: "");
         }
     }
 
@@ -159,76 +142,71 @@ public sealed class ProtocolGraphBuilder
             ComplexityScore: score,
             Tier: tier,
             Known: true,
-            VersionRanges: history.History.Keys.Select(RangeLabel).ToArray()));
+            VersionRanges: history.History.Keys.Select(ProtodefTypeFacts.RangeLabel).ToArray()));
 
         foreach (var (range, type) in history.History)
         {
-            AddRange(nodeId, RangeLabel(range));
+            AddRange(nodeId, ProtodefTypeFacts.RangeLabel(range));
             if (type is null) continue;
-            ScanTree(nodeId, type.CreatePrimitiveResolvedCopy(), packetSourceId: null, range: RangeLabel(range), path: "");
+            ScanTree(nodeId, type.CreatePrimitiveResolvedCopy(), packetSourceId: null, range: ProtodefTypeFacts.RangeLabel(range), path: "");
         }
     }
 
     private void ScanTree(string ownerId, ProtodefType type, string? packetSourceId, string range, string path)
     {
-        var kindName = ProtodefTypeAnalyzer.GetKindName(type);
-        var targetId = AddTypeNode(kindName);
-
-        if (targetId is not null)
+        ProtodefTypeFacts.VisitAll(type, path, ProtodefTypeFacts.DottedChildPath, (node, nodePath, _) =>
         {
-            AddRange(targetId, range);
-            AddEdge(ownerId, targetId, type, path, range);
+            var kindName = ProtodefTypeFacts.KindName(node);
+            var targetId = AddTypeNode(kindName);
 
-            if (packetSourceId is not null && IsNamedTypeId(targetId))
+            if (targetId is not null)
             {
-                if (!_namedTypePacketRefs.TryGetValue(targetId, out var refs))
-                    _namedTypePacketRefs[targetId] = refs = new HashSet<string>(StringComparer.Ordinal);
-                refs.Add(packetSourceId);
+                AddRange(targetId, range);
+                AddEdge(ownerId, targetId, node, nodePath, range);
+
+                if (packetSourceId is not null && IsNamedTypeId(targetId))
+                {
+                    if (!_namedTypePacketRefs.TryGetValue(targetId, out var refs))
+                        _namedTypePacketRefs[targetId] = refs = new HashSet<string>(StringComparer.Ordinal);
+                    refs.Add(packetSourceId);
+                }
             }
-        }
 
-        if (ShapeKinds.Contains(kindName))
-            Increment(_shapeRefs, kindName);
-
-        foreach (var (childKey, child) in type.Children)
-        {
-            var childPath = string.IsNullOrEmpty(path)
-                ? childKey ?? "_"
-                : path + "." + (childKey ?? "_");
-            ScanTree(ownerId, child, packetSourceId, range, childPath);
-        }
+            if (ProtodefTypeFacts.IsShape(kindName))
+                Increment(_shapeRefs, kindName);
+        });
     }
 
     private string? AddTypeNode(string kindName)
     {
-        if (ShapeKinds.Contains(kindName))
+        if (ProtodefTypeFacts.IsShape(kindName))
         {
             var id = ShapeId(kindName);
             AddNode(new ProtocolGraphNode(id, kindName, "shape"));
             return id;
         }
 
-        if (PrimitiveKinds.Contains(kindName) || _nativeTypes.Contains(kindName))
+        if (ProtodefTypeFacts.IsPrimitive(kindName) || _nativeTypes.Contains(kindName))
         {
             var id = NativeId(kindName);
             AddNode(new ProtocolGraphNode(id, kindName, "nativeType"));
             return id;
         }
 
-        var resolvedName = ResolveKnownTypeName(kindName);
+        var resolvedName = _knownTypeResolver.Resolve(kindName);
         var known = _knownTypes.Contains(resolvedName);
         var nodeId = NamedTypeId(resolvedName);
-        AddNode(new ProtocolGraphNode(nodeId, ShortTypeName(resolvedName), "namedType", Known: known));
+        AddNode(new ProtocolGraphNode(nodeId, ProtodefTypeFacts.ShortTypeName(resolvedName), "namedType", Known: known));
         return nodeId;
     }
 
     private void AddEdge(string from, string to, ProtodefType type, string path, string range)
     {
         var edgeKind = to.StartsWith("shape:", StringComparison.Ordinal) ? "containsShape" : "usesType";
-        var caseLabel = TryGetSwitchCase(path);
+        var caseLabel = ProtodefTypeFacts.TryGetSwitchCase(path);
         var id = $"{from}->{to}|{edgeKind}|{path}|{range}|{caseLabel}";
         if (_edges.ContainsKey(id)) return;
-        _edges[id] = new ProtocolGraphEdge(id, from, to, edgeKind, EmptyToNull(path), range, caseLabel);
+        _edges[id] = new ProtocolGraphEdge(id, from, to, edgeKind, ProtodefTypeFacts.EmptyToNull(path), range, caseLabel);
     }
 
     private void AddNode(ProtocolGraphNode node)
@@ -256,35 +234,9 @@ public sealed class ProtocolGraphBuilder
         ranges.Add(range);
     }
 
-    private static bool MatchesNamespace(string packetNamespace, string? ns, string? direction)
-    {
-        if (!string.IsNullOrWhiteSpace(ns) && !packetNamespace.StartsWith(ns + ".", StringComparison.Ordinal)) return false;
-        if (!string.IsNullOrWhiteSpace(direction) && !packetNamespace.EndsWith("." + direction, StringComparison.Ordinal)) return false;
-        return true;
-    }
-
-    private static string? TryGetSwitchCase(string path)
-    {
-        if (string.IsNullOrEmpty(path)) return null;
-        var last = path.Split('.').LastOrDefault();
-        return last is "type" or "countType" or "default" or null ? null : last;
-    }
-
     private static void Increment(Dictionary<string, int> dictionary, string key)
     {
         dictionary[key] = dictionary.TryGetValue(key, out var value) ? value + 1 : 1;
-    }
-
-    private string ResolveKnownTypeName(string typeName)
-    {
-        if (_knownTypes.Contains(typeName)) return typeName;
-        return _knownTypeAliases.TryGetValue(typeName, out var resolved) ? resolved : typeName;
-    }
-
-    private static string ShortTypeName(string typeName)
-    {
-        var index = typeName.LastIndexOf('.');
-        return index >= 0 ? typeName[(index + 1)..] : typeName;
     }
 
     private static string PacketId(string packetNamespace, string packetName) => $"packet:{packetNamespace}.{packetName}";
@@ -293,8 +245,6 @@ public sealed class ProtocolGraphBuilder
     private static string ShapeId(string kindName) => $"shape:{kindName}";
     private static bool IsNamedTypeId(string id) => id.StartsWith("type:", StringComparison.Ordinal);
     private static string LabelFromNodeId(string id) => id.Contains(':') ? id[(id.IndexOf(':') + 1)..] : id;
-    private static string? EmptyToNull(string value) => string.IsNullOrEmpty(value) ? null : value;
     private static int KindOrder(string kind) => kind switch { "packet" => 0, "namedType" => 1, "shape" => 2, "nativeType" => 3, _ => 9 };
-    private static string RangeLabel(ProtocolRange range) => range.From == range.To ? range.From.ToString() : $"{range.From}-{range.To}";
 }
 

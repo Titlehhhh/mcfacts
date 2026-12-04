@@ -29,7 +29,7 @@ public static class ProtodefPrimitiveExtensions
 
     extension(ProtodefType type)
     {
-        public bool IsSimpleTypeForGenerator(int maxDepth = -1)
+        public bool IsSimpleTypeForGenerator()
         {
             static bool IsPrimitiveRecursive(ProtodefType pt, int depth)
             {

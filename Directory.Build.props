@@ -1,0 +1,25 @@
+<Project>
+
+  <!-- Settings shared by every project in the repository. Project files keep only what is
+       specific to them (output type, AOT, packaging, references). -->
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+
+    <!-- The single place the shipped version is defined. -->
+    <Version>0.1.0-alpha.1</Version>
+
+    <RepositoryUrl>https://github.com/Titlehhhh/mcfacts.git</RepositoryUrl>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+  </PropertyGroup>
+
+  <!-- Release output is a deployment artifact, not a debugging one: no project produces a .pdb,
+       so a packed tool package cannot pick one up from a dependency's output. -->
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+  </PropertyGroup>
+
+</Project>

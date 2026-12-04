@@ -20,7 +20,7 @@ public static class ProtocolSchemaSerializer
         // (the old ProtocolRangeJsonConverter did the same) and the value is the ProtoDef node.
         var json = new JsonObject();
         foreach (var (range, type) in history)
-            json[range.ToString()] = ProtodefJsonWriter.ToNode(type);
+            json[range.ToString()] = type?.ToJsonNode();
 
         ApplyVersionAliases(json, supportedRange);
         return json;

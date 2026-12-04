@@ -1,10 +1,8 @@
-using System;
-using System.Collections.Generic;
 using System.IO;
 using System.Text;
-using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Protodef.Converters;
 using Protodef.Enumerable;
 using Protodef.Primitive;
 
@@ -12,9 +10,13 @@ namespace Protodef;
 
 /// <summary>
 /// Writes a ProtoDef type tree to JSON without the reflection-based serializer. The shapes match
-/// the old <see cref="Converters.ProtodefTypeConverter"/> output byte for byte: primitives are
-/// bare strings, everything else is a two-element array <c>[name, payload]</c>.
+/// the schema shape the model declared through attributes before the writer took over: primitives
+/// are bare strings, everything else is a two-element array <c>[name, payload]</c>.
 /// </summary>
+/// <remarks>
+/// There is one traversal (<see cref="ToNode"/>); the text form renders the node it builds. That
+/// keeps the two forms from drifting: a construct that is modelled in one is modelled in both.
+/// </remarks>
 internal static class ProtodefJsonWriter
 {
     public static string ToJson(ProtodefType type)
@@ -22,278 +24,10 @@ internal static class ProtodefJsonWriter
         using var stream = new MemoryStream();
         using (var writer = new Utf8JsonWriter(stream, new JsonWriterOptions { Indented = true }))
         {
-            Write(writer, type);
+            ToNode(type)?.WriteTo(writer);
         }
 
         return Encoding.UTF8.GetString(stream.ToArray());
-    }
-
-    public static void Write(Utf8JsonWriter writer, ProtodefType? value)
-    {
-        if (value is null)
-        {
-            writer.WriteNullValue();
-            return;
-        }
-
-        switch (value)
-        {
-            case ProtodefVarInt:
-                writer.WriteStringValue("varint");
-                return;
-            case ProtodefVarLong:
-                writer.WriteStringValue("varlong");
-                return;
-            case ProtodefVoid:
-                writer.WriteStringValue("void");
-                return;
-            case ProtodefString:
-                writer.WriteStringValue("string");
-                return;
-            case ProtodefBool:
-                writer.WriteStringValue("bool");
-                return;
-            case ProtodefCustomType custom:
-                writer.WriteStringValue(custom.Name);
-                return;
-            case ProtodefNumericType numeric:
-                writer.WriteStringValue(numeric.ProtodefName);
-                return;
-        }
-
-        writer.WriteStartArray();
-
-        switch (value)
-        {
-            case ProtodefBitField bitField:
-                writer.WriteStringValue("bitfield");
-                writer.WriteStartArray();
-                foreach (var node in bitField)
-                    WriteBitFieldNode(writer, node);
-                writer.WriteEndArray();
-                break;
-            case ProtodefBitFlags bitFlags:
-                writer.WriteStringValue("bitflags");
-                WriteBitFlags(writer, bitFlags);
-                break;
-            case ProtodefBuffer buffer:
-                writer.WriteStringValue("buffer");
-                WriteBuffer(writer, buffer);
-                break;
-            case ProtodefMapper mapper:
-                writer.WriteStringValue("mapper");
-                WriteMapper(writer, mapper);
-                break;
-            case ProtodefArray array:
-                writer.WriteStringValue("array");
-                WriteArray(writer, array);
-                break;
-            case ProtodefPrefixedString prefixed:
-                writer.WriteStringValue("pstring");
-                writer.WriteStartObject();
-                writer.WritePropertyName("countType");
-                Write(writer, prefixed.CountType);
-                writer.WriteEndObject();
-                break;
-            case ProtodefCustomSwitch customSwitch:
-                writer.WriteStringValue(customSwitch.Owner);
-                WriteSwitch(writer, customSwitch);
-                break;
-            case ProtodefSwitch sw:
-                writer.WriteStringValue("switch");
-                WriteSwitch(writer, sw);
-                break;
-            case ProtodefTopBitSetTerminatedArray topBitSet:
-                writer.WriteStringValue("topBitSetTerminatedArray");
-                writer.WriteStartObject();
-                writer.WritePropertyName("type");
-                Write(writer, topBitSet.Type);
-                writer.WriteEndObject();
-                break;
-            case ProtodefOption option:
-                writer.WriteStringValue("option");
-                Write(writer, option.Type);
-                break;
-            case ProtodefContainer container:
-                writer.WriteStringValue("container");
-                writer.WriteStartArray();
-                foreach (var field in container.Fields)
-                    WriteField(writer, field);
-                writer.WriteEndArray();
-                break;
-            case ProtodefRegistryEntryHolder holder:
-                writer.WriteStringValue("registryEntryHolder");
-                writer.WriteStartObject();
-                writer.WriteString("baseName", holder.BaseName);
-                writer.WritePropertyName("otherwise");
-                WriteField(writer, holder.Otherwise);
-                writer.WriteEndObject();
-                break;
-            case ProtodefRegistryEntryHolderSet holderSet:
-                writer.WriteStringValue("registryEntryHolderSet");
-                writer.WriteStartObject();
-                writer.WritePropertyName("base");
-                WriteField(writer, holderSet.Base);
-                writer.WritePropertyName("otherwise");
-                WriteField(writer, holderSet.Otherwise);
-                writer.WriteEndObject();
-                break;
-            case ProtodefLoop loop:
-                writer.WriteStringValue(loop.LoopName);
-                writer.WriteStartObject();
-                writer.WriteNumber("endVal", loop.EndValue);
-                writer.WritePropertyName("type");
-                Write(writer, loop.Type);
-                writer.WriteEndObject();
-                break;
-            default:
-                throw new NotSupportedException(
-                    $"Don't know how to serialize protodef type of runtime type {value.GetType().FullName}");
-        }
-
-        writer.WriteEndArray();
-    }
-
-    private static void WriteField(Utf8JsonWriter writer, ProtodefContainerField field)
-    {
-        writer.WriteStartObject();
-        if (field.WireIndex is { } wireIndex)
-            writer.WriteNumber("wireIndex", wireIndex);
-        if (field.Anon is { } anon)
-            writer.WriteBoolean("anon", anon);
-        if (field.Name is not null)
-            writer.WriteString("name", field.Name);
-        writer.WritePropertyName("type");
-        Write(writer, field.Type);
-        writer.WriteEndObject();
-    }
-
-    private static void WriteBitFieldNode(Utf8JsonWriter writer, ProtodefBitFieldNode node)
-    {
-        writer.WriteStartObject();
-        writer.WriteString("name", node.Name);
-        writer.WriteNumber("size", node.Size);
-        writer.WriteBoolean("signed", node.Signed);
-        writer.WriteEndObject();
-    }
-
-    private static void WriteBitFlags(Utf8JsonWriter writer, ProtodefBitFlags flags)
-    {
-        writer.WriteStartObject();
-        writer.WriteString("type", flags.Type);
-        writer.WritePropertyName("flags");
-        writer.WriteStartArray();
-        foreach (var flag in flags.Flags)
-        {
-            if (flag is string text)
-                writer.WriteStringValue(text);
-            else
-                throw new JsonException(
-                    $"Flag must be a string, but got {flag?.GetType().Name ?? "null"}");
-        }
-
-        writer.WriteEndArray();
-        if (flags.Big)
-            writer.WriteBoolean("big", true);
-        if (flags.Shift != 0)
-            writer.WriteNumber("shift", flags.Shift);
-        writer.WriteEndObject();
-    }
-
-    private static void WriteBuffer(Utf8JsonWriter writer, ProtodefBuffer buffer)
-    {
-        writer.WriteStartObject();
-        if (buffer.CountType is not null)
-        {
-            writer.WritePropertyName("countType");
-            Write(writer, buffer.CountType);
-        }
-
-        if (buffer.Count is not null)
-        {
-            writer.WritePropertyName("count");
-            WriteCount(writer, buffer.Count);
-        }
-
-        if (buffer.Rest is { } rest)
-            writer.WriteBoolean("rest", rest);
-        writer.WriteEndObject();
-    }
-
-    private static void WriteArray(Utf8JsonWriter writer, ProtodefArray array)
-    {
-        writer.WriteStartObject();
-        writer.WritePropertyName("type");
-        Write(writer, array.Type);
-        if (array.CountType is not null)
-        {
-            writer.WritePropertyName("countType");
-            Write(writer, array.CountType);
-        }
-
-        if (array.Count is not null)
-        {
-            writer.WritePropertyName("count");
-            WriteCount(writer, array.Count);
-        }
-
-        writer.WriteEndObject();
-    }
-
-    private static void WriteMapper(Utf8JsonWriter writer, ProtodefMapper mapper)
-    {
-        writer.WriteStartObject();
-        writer.WritePropertyName("type");
-        Write(writer, mapper.Type);
-        writer.WritePropertyName("mappings");
-        writer.WriteStartObject();
-        foreach (var (key, value) in mapper.Mappings)
-            writer.WriteString(key, value);
-        writer.WriteEndObject();
-        writer.WriteEndObject();
-    }
-
-    private static void WriteSwitch(Utf8JsonWriter writer, ProtodefSwitch sw)
-    {
-        writer.WriteStartObject();
-        writer.WriteString("compareTo", sw.CompareTo);
-        if (sw.CompareToValue is not null)
-            writer.WriteString("compareToValue", sw.CompareToValue);
-        if (sw.Fields is not null)
-        {
-            writer.WritePropertyName("fields");
-            writer.WriteStartObject();
-            foreach (var (key, value) in sw.Fields)
-            {
-                writer.WritePropertyName(key);
-                Write(writer, value);
-            }
-
-            writer.WriteEndObject();
-        }
-
-        if (sw.Default is not null)
-        {
-            writer.WritePropertyName("default");
-            Write(writer, sw.Default);
-        }
-
-        writer.WriteEndObject();
-    }
-
-    private static void WriteCount(Utf8JsonWriter writer, object count)
-    {
-        switch (count)
-        {
-            case int value:
-                writer.WriteNumberValue(value);
-                break;
-            case string text:
-                writer.WriteStringValue(text);
-                break;
-            default:
-                throw new JsonException($"Unsupported type {count.GetType()} for Count");
-        }
     }
 
     // ---- JsonNode form (used to compose the schema payload) --------------------------------
@@ -308,15 +42,15 @@ internal static class ProtodefJsonWriter
         switch (value)
         {
             case ProtodefVarInt:
-                return JsonValue.Create("varint");
+                return JsonValue.Create(ProtodefTypeNames.VarInt.Name);
             case ProtodefVarLong:
-                return JsonValue.Create("varlong");
+                return JsonValue.Create(ProtodefTypeNames.VarLong.Name);
             case ProtodefVoid:
-                return JsonValue.Create("void");
+                return JsonValue.Create(ProtodefTypeNames.Void.Name);
             case ProtodefString:
-                return JsonValue.Create("string");
+                return JsonValue.Create(ProtodefTypeNames.String.Name);
             case ProtodefBool:
-                return JsonValue.Create("bool");
+                return JsonValue.Create(ProtodefTypeNames.Bool.Name);
             case ProtodefCustomType custom:
                 return JsonValue.Create(custom.Name);
             case ProtodefNumericType numeric:
@@ -328,30 +62,30 @@ internal static class ProtodefJsonWriter
         switch (value)
         {
             case ProtodefBitField bitField:
-                AddNode(wrapper, JsonValue.Create("bitfield"));
+                AddNode(wrapper, JsonValue.Create(ProtodefTypeNames.BitField.Name));
                 var bitFieldNodes = new JsonArray();
                 foreach (var node in bitField)
                     AddNode(bitFieldNodes, BitFieldNode(node));
                 AddNode(wrapper, bitFieldNodes);
                 break;
             case ProtodefBitFlags bitFlags:
-                AddNode(wrapper, JsonValue.Create("bitflags"));
+                AddNode(wrapper, JsonValue.Create(ProtodefTypeNames.BitFlags.Name));
                 AddNode(wrapper, BitFlagsNode(bitFlags));
                 break;
             case ProtodefBuffer buffer:
-                AddNode(wrapper, JsonValue.Create("buffer"));
+                AddNode(wrapper, JsonValue.Create(ProtodefTypeNames.Buffer.Name));
                 AddNode(wrapper, BufferNode(buffer));
                 break;
             case ProtodefMapper mapper:
-                AddNode(wrapper, JsonValue.Create("mapper"));
+                AddNode(wrapper, JsonValue.Create(ProtodefTypeNames.Mapper.Name));
                 AddNode(wrapper, MapperNode(mapper));
                 break;
             case ProtodefArray array:
-                AddNode(wrapper, JsonValue.Create("array"));
+                AddNode(wrapper, JsonValue.Create(ProtodefTypeNames.Array.Name));
                 AddNode(wrapper, ArrayNode(array));
                 break;
             case ProtodefPrefixedString prefixed:
-                AddNode(wrapper, JsonValue.Create("pstring"));
+                AddNode(wrapper, JsonValue.Create(ProtodefTypeNames.PrefixedString.Name));
                 AddNode(wrapper, new JsonObject { ["countType"] = ToNode(prefixed.CountType) });
                 break;
             case ProtodefCustomSwitch customSwitch:
@@ -359,26 +93,26 @@ internal static class ProtodefJsonWriter
                 AddNode(wrapper, SwitchNode(customSwitch));
                 break;
             case ProtodefSwitch sw:
-                AddNode(wrapper, JsonValue.Create("switch"));
+                AddNode(wrapper, JsonValue.Create(ProtodefTypeNames.Switch.Name));
                 AddNode(wrapper, SwitchNode(sw));
                 break;
             case ProtodefTopBitSetTerminatedArray topBitSet:
-                AddNode(wrapper, JsonValue.Create("topBitSetTerminatedArray"));
+                AddNode(wrapper, JsonValue.Create(ProtodefTypeNames.TopBitSetTerminatedArray.Name));
                 AddNode(wrapper, new JsonObject { ["type"] = ToNode(topBitSet.Type) });
                 break;
             case ProtodefOption option:
-                AddNode(wrapper, JsonValue.Create("option"));
+                AddNode(wrapper, JsonValue.Create(ProtodefTypeNames.Option.Name));
                 AddNode(wrapper, ToNode(option.Type));
                 break;
             case ProtodefContainer container:
-                AddNode(wrapper, JsonValue.Create("container"));
+                AddNode(wrapper, JsonValue.Create(ProtodefTypeNames.Container.Name));
                 var fields = new JsonArray();
                 foreach (var field in container.Fields)
                     AddNode(fields, FieldNode(field));
                 AddNode(wrapper, fields);
                 break;
             case ProtodefRegistryEntryHolder holder:
-                AddNode(wrapper, JsonValue.Create("registryEntryHolder"));
+                AddNode(wrapper, JsonValue.Create(ProtodefTypeNames.RegistryEntryHolder.Name));
                 AddNode(wrapper, new JsonObject
                 {
                     ["baseName"] = JsonValue.Create(holder.BaseName),
@@ -386,7 +120,7 @@ internal static class ProtodefJsonWriter
                 });
                 break;
             case ProtodefRegistryEntryHolderSet holderSet:
-                AddNode(wrapper, JsonValue.Create("registryEntryHolderSet"));
+                AddNode(wrapper, JsonValue.Create(ProtodefTypeNames.RegistryEntryHolderSet.Name));
                 AddNode(wrapper, new JsonObject
                 {
                     ["base"] = FieldNode(holderSet.Base),

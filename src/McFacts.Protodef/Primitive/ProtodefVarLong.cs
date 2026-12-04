@@ -2,8 +2,6 @@
 
 public sealed class ProtodefVarLong : ProtodefType
 {
-    private static readonly int hash = "varlong".GetHashCode();
-
     public override string ToString()
     {
         return "varlong";
@@ -17,15 +15,5 @@ public sealed class ProtodefVarLong : ProtodefType
     public override object Clone()
     {
         return new ProtodefVarLong();
-    }
-
-    public override bool Equals(object? obj)
-    {
-        return ReferenceEquals(this, obj) || obj is ProtodefVarLong;
-    }
-
-    public override int GetHashCode()
-    {
-        return hash;
     }
 }
