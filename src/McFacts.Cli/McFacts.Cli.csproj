@@ -10,8 +10,8 @@
          RID. Native AOT cannot cross-compile between operating systems, so `dotnet pack`
          without -r only builds the RIDs this machine can publish (win-x64 on Windows), and
          `dotnet pack -r <rid>` builds one RID on a matching host. CI supplies the rest. -->
-    <RuntimeIdentifiers>win-x64;linux-x64;linux-arm64;osx-arm64;osx-x64</RuntimeIdentifiers>
-    <ToolPackageRuntimeIdentifiers>win-x64;linux-x64;linux-arm64;osx-arm64;osx-x64</ToolPackageRuntimeIdentifiers>
+    <RuntimeIdentifiers>win-x64;linux-x64;linux-arm64</RuntimeIdentifiers>
+    <ToolPackageRuntimeIdentifiers>win-x64;linux-x64;linux-arm64</ToolPackageRuntimeIdentifiers>
   </PropertyGroup>
 
   <PropertyGroup>

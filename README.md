@@ -52,7 +52,7 @@ mcfacts versions --data ../minecraft-data --format toon
 ## Releases
 
 Every `v*` tag runs `.github/workflows/release.yml`: it verifies the build and tests, packs
-the tool for all five RIDs on matching runners, and attaches the packages to a GitHub
+the tool for each supported RID on a matching runner, and attaches the packages to a GitHub
 Release. Release assets:
 
 - `mcfacts.<version>.nupkg` — the pointer package, for `dotnet tool install`;
@@ -84,7 +84,7 @@ and runs the native binary; installing the same pointer on another OS picks that
 `ToolPackageRuntimeIdentifiers` lists the platforms the package supports:
 
 ```text
-win-x64; linux-x64; linux-arm64; osx-arm64; osx-x64
+win-x64; linux-x64; linux-arm64
 ```
 
 Native AOT cannot cross-compile between operating systems, so a machine can only build the
@@ -98,8 +98,6 @@ dotnet pack src/McFacts.Cli -c Release
 # one RID, on a host with the same OS
 dotnet pack src/McFacts.Cli -c Release -r linux-x64      # Linux x64 runner
 dotnet pack src/McFacts.Cli -c Release -r linux-arm64    # Linux arm64 runner
-dotnet pack src/McFacts.Cli -c Release -r osx-arm64      # macOS arm64 runner
-dotnet pack src/McFacts.Cli -c Release -r osx-x64        # macOS x64 runner
 ```
 
 All packages land in `artifacts/packages/`. A release needs the pointer package plus every RID

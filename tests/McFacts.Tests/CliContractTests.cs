@@ -17,7 +17,8 @@ namespace McFacts.Tests;
 
 public class CliContractTests
 {
-    private const string MissingCheckout = @"C:\definitely-not-a-mcfacts-checkout";
+    private static readonly string MissingCheckout =
+        Path.Combine(Path.GetTempPath(), "mcfacts-missing-checkout", Guid.NewGuid().ToString("N"));
 
     private static readonly ProtocolRange Range = new(735, 777);
 

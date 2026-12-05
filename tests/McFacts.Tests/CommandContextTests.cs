@@ -9,7 +9,8 @@ namespace McFacts.Tests;
 
 public class CommandContextTests
 {
-    private const string MissingCheckout = @"C:\definitely-not-a-mcfacts-checkout";
+    private static readonly string MissingCheckout =
+        Path.Combine(Path.GetTempPath(), "mcfacts-missing-checkout", Guid.NewGuid().ToString("N"));
 
     [Fact]
     public void InvalidFormatIsAnInvalidArgumentNotADataError()
