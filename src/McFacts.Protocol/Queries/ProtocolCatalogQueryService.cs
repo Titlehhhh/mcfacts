@@ -5,10 +5,6 @@ using ProtoCore;
 
 namespace McFacts.Protocol.Queries;
 
-/// <summary>
-/// Queries answered by the version catalogue alone. Nothing here reads <c>protocol.json</c>,
-/// so these commands stay fast regardless of how expensive a full protocol load is.
-/// </summary>
 public sealed class ProtocolCatalogQueryService
 {
     private readonly ProtocolCatalog _catalog;
@@ -20,19 +16,22 @@ public sealed class ProtocolCatalogQueryService
         _supported = supported;
     }
 
-    /// <summary>
-    /// The <c>versions</c> payload, read from the catalogue.
-    /// </summary>
-    public ProtocolVersionsResult GetVersions() =>
-        BuildVersions(
-            _catalog.Protocols.Select(
-                kv => new ProtocolVersionEntry(kv.Key, kv.Value.MinecraftVersions.ToArray())),
-            _supported);
+    public ProtocolVersionsResult GetVersions()
+    {
+        var versions = _catalog.Protocols.Select(
+            kv => new ProtocolVersionEntry(kv.Key, kv.Value.MinecraftVersions.ToArray()));
 
-    /// <summary>
-    /// Single place that turns version entries into the <c>versions</c> payload, so the
-    /// catalogue path and the full-repository path cannot drift apart.
-    /// </summary>
+        return BuildVersions(versions, ActualRange());
+    }
+
+    private ProtocolRange ActualRange()
+    {
+        if (_catalog.Protocols.Count == 0)
+            return _supported;
+
+        return new ProtocolRange(_catalog.Protocols.Keys.Min(), _catalog.Protocols.Keys.Max());
+    }
+
     internal static ProtocolVersionsResult BuildVersions(
         IEnumerable<ProtocolVersionEntry> versions,
         ProtocolRange supported)

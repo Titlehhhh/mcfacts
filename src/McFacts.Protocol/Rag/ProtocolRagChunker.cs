@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.Linq;
 using System.Security.Cryptography;
@@ -13,6 +14,28 @@ namespace McFacts.Protocol.Rag;
 
 public sealed partial class ProtocolRagChunker
 {
+    public const string AllKind = "all";
+    public const string PacketKind = "packet";
+    public const string TypeKind = "type";
+    private const int NodeVisitMaxDepth = 128;
+    private const string ContentHashFormatVersion = "rag-chunk/2";
+    private const string RangePathPrefix = "range/";
+    private const string VersionRangeChunkKind = "version-range";
+    private const string OwnerHeader = "owner: ";
+    private const string ChunkHeader = "chunk: ";
+    private const string PathHeader = "path: ";
+    private const string VersionRangeHeader = "version range: ";
+    private const string UnnamedSegment = "_";
+    private const char FilterTokenSeparator = '|';
+
+    private static readonly FrozenDictionary<string, ProtocolRagOwnerKind> OwnerKinds =
+        new Dictionary<string, ProtocolRagOwnerKind>(StringComparer.OrdinalIgnoreCase)
+        {
+            [AllKind] = ProtocolRagOwnerKind.All,
+            [PacketKind] = ProtocolRagOwnerKind.Packet,
+            [TypeKind] = ProtocolRagOwnerKind.Type
+        }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
+
     private readonly IProtocolRepository _repository;
     private readonly ComplexityThresholds _thresholds;
     private readonly ProtocolRagChunkOptions _options;
@@ -27,11 +50,14 @@ public sealed partial class ProtocolRagChunker
         _options = options ?? new ProtocolRagChunkOptions();
     }
 
-    public ProtocolRagChunkSet BuildChunks(string kind = "all", string? filter = null)
+    public ProtocolRagChunkSet BuildChunks(string kind = AllKind, string? filter = null) =>
+        BuildChunks(ParseOwnerKind(kind), filter);
+
+    public ProtocolRagChunkSet BuildChunks(ProtocolRagOwnerKind kind, string? filter = null)
     {
         var chunks = new List<ProtocolRagChunk>();
 
-        if (kind is "all" or "packet")
+        if (kind is ProtocolRagOwnerKind.All or ProtocolRagOwnerKind.Packet)
         {
             foreach (var (ns, packets) in _repository.GetPackets().OrderBy(x => x.Key, StringComparer.Ordinal))
             foreach (var (packetName, packet) in packets.OrderBy(x => x.Key, StringComparer.Ordinal))
@@ -42,7 +68,7 @@ public sealed partial class ProtocolRagChunker
             }
         }
 
-        if (kind is "all" or "type")
+        if (kind is ProtocolRagOwnerKind.All or ProtocolRagOwnerKind.Type)
         {
             foreach (var typeId in _repository.GetTypes().OrderBy(x => x, StringComparer.Ordinal))
             {
@@ -64,7 +90,7 @@ public sealed partial class ProtocolRagChunker
         var history = _repository.GetTypeHistory(ownerId);
         var score = PacketComplexityScorer.Compute(history.History);
         return BuildOwnerChunks(
-            ownerKind: "type",
+            ownerKind: TypeKind,
             ownerId: ownerId,
             displayName: history.Name,
             history: history.History,
@@ -75,7 +101,7 @@ public sealed partial class ProtocolRagChunker
     {
         var score = PacketComplexityScorer.Compute(packet.History);
         return BuildOwnerChunks(
-            ownerKind: "packet",
+            ownerKind: PacketKind,
             ownerId: ownerId,
             displayName: packet.Name,
             history: packet.History,
@@ -86,14 +112,29 @@ public sealed partial class ProtocolRagChunker
         string ownerKind,
         string ownerId,
         string displayName,
-        Dictionary<ProtocolRange, ProtodefType?> history,
+        IReadOnlyDictionary<ProtocolRange, ProtodefType?> history,
         string tier)
     {
+        var ranges = history
+            .OrderBy(x => x.Key.From)
+            .ThenBy(x => x.Key.To)
+            .Select(x => PrepareRange(x.Key, x.Value))
+            .ToArray();
+
+        var ownerFields = new HashSet<string>(StringComparer.Ordinal);
+        var ownerKinds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var rawType in history.Values.Where(x => x is not null))
+        {
+            var facts = CollectFacts(rawType!);
+            ownerFields.UnionWith(facts.Fields);
+            ownerKinds.UnionWith(facts.Kinds);
+        }
+
+        var fieldList = SortedUnique(ownerFields);
+        var kindList = SortedUnique(ownerKinds);
+        var categories = ClassifyCategories(history, fieldList, kindList);
+        var hints = ClassifySemantic(ownerId, fieldList, kindList);
         var chunks = new List<ProtocolRagChunk>();
-        var ownerFields = StableUnique(history.Values.Where(x => x is not null).SelectMany(x => CollectFields(x!)));
-        var ownerKinds = StableUnique(history.Values.Where(x => x is not null).SelectMany(x => CollectKinds(x!)));
-        var categories = ClassifyCategories(history, ownerFields, ownerKinds);
-        var hints = ClassifySemantic(ownerId, ownerFields, ownerKinds);
 
         chunks.Add(MakeChunk(
             ownerKind,
@@ -101,57 +142,96 @@ public sealed partial class ProtocolRagChunker
             "owner-summary",
             "summary",
             "all",
-            ownerFields,
-            ownerKinds,
+            fieldList,
+            kindList,
             categories,
             hints,
-            $"{ownerKind} {ownerId} name={displayName} tier={tier} ranges={string.Join(", ", history.Keys.Select(ProtodefTypeFacts.RangeLabel))}"));
+            $"{ownerKind} {ownerId} name={displayName} tier={tier} ranges={string.Join(", ", ranges.Select(x => x.Label))}"));
 
-        foreach (var (range, rawType) in history.OrderBy(x => x.Key.From).ThenBy(x => x.Key.To))
+        foreach (var range in ranges)
         {
-            var rangeLabel = ProtodefTypeFacts.RangeLabel(range);
-            if (rawType is null)
+            if (range.Type is null)
             {
                 chunks.Add(MakeChunk(
                     ownerKind,
                     ownerId,
-                    "version-range",
-                    $"range/{rangeLabel}",
-                    rangeLabel,
+                    VersionRangeChunkKind,
+                    $"{RangePathPrefix}{range.Label}",
+                    range.Label,
                     [],
                     ["null"],
                     [.. categories, "version-null"],
                     hints,
-                    $"range {rangeLabel} is null"));
+                    $"range {range.Label} is null"));
                 continue;
             }
 
-            var type = rawType.CreatePrimitiveResolvedCopy();
-            var fields = StableUnique(CollectFields(type));
-            var kinds = StableUnique(CollectKinds(type));
-            var topFields = type is ProtodefContainer container ? container.Fields : [];
+            var topFields = range.Type is ProtodefContainer container
+                ? container.Fields.OrderBy(f => f.Name ?? "", StringComparer.Ordinal).ToArray()
+                : [];
 
             chunks.Add(MakeChunk(
                 ownerKind,
                 ownerId,
-                "version-range",
-                $"range/{rangeLabel}",
-                rangeLabel,
-                fields,
-                kinds,
+                VersionRangeChunkKind,
+                $"{RangePathPrefix}{range.Label}",
+                range.Label,
+                range.Fields,
+                range.Kinds,
                 categories,
                 hints,
-                $"range {rangeLabel} root={DescribeType(type)} topFields={string.Join(", ", topFields.Select(f => f.Name))}"));
+                $"range {range.Label} root={DescribeType(range.Type)} topFields={string.Join(", ", topFields.Select(f => f.Name))}"));
 
-            AddFieldBatches(chunks, ownerKind, ownerId, rangeLabel, topFields, categories, hints);
-            VisitNode(chunks, ownerKind, ownerId, rangeLabel, type, $"range/{rangeLabel}", categories, hints);
+            AddFieldBatches(chunks, ownerKind, ownerId, range.Label, topFields, categories, hints);
+            VisitRange(chunks, ownerKind, ownerId, range.Label, range.Type, $"{RangePathPrefix}{range.Label}", categories, hints);
         }
 
         return chunks
-            .GroupBy(chunk => chunk.Id, StringComparer.Ordinal)
-            .Select(group => group.First())
+            .DistinctBy(chunk => chunk.Id, StringComparer.Ordinal)
             .OrderBy(chunk => chunk.Id, StringComparer.Ordinal)
             .ToArray();
+    }
+
+    private static (ProtocolRange Range, string Label, ProtodefType? Type, HashSet<string> Fields, HashSet<string> Kinds) PrepareRange(
+        ProtocolRange range,
+        ProtodefType? rawType)
+    {
+        var label = ProtodefTypeFacts.RangeLabel(range);
+        if (rawType is null)
+            return (range, label, null, new HashSet<string>(StringComparer.Ordinal), new HashSet<string>(StringComparer.Ordinal));
+
+        var type = rawType.CreatePrimitiveResolvedCopy();
+        var facts = CollectFacts(type);
+        return (range, label, type, facts.Fields, facts.Kinds);
+    }
+
+    private static (HashSet<string> Fields, HashSet<string> Kinds) CollectFacts(ProtodefType root)
+    {
+        var fields = new HashSet<string>(StringComparer.Ordinal);
+        var kinds = new HashSet<string>(StringComparer.Ordinal);
+        var pending = new Stack<ProtodefType>();
+        pending.Push(root);
+
+        while (pending.Count > 0)
+        {
+            var node = pending.Pop();
+            kinds.Add(ProtodefTypeFacts.KindName(node));
+            AddFieldNames(node, fields);
+
+            foreach (var (_, child) in node.Children)
+                pending.Push(child);
+        }
+
+        return (fields, kinds);
+    }
+
+    private static void AddFieldNames(ProtodefType node, HashSet<string> fields)
+    {
+        if (node is not ProtodefContainer container) return;
+
+        foreach (var field in container.Fields)
+            if (!string.IsNullOrWhiteSpace(field.Name))
+                fields.Add(field.Name!);
     }
 
     private void AddFieldBatches(
@@ -163,56 +243,75 @@ public sealed partial class ProtocolRagChunker
         string[] categories,
         string[] hints)
     {
-        if (fields.Count <= _options.EffectiveFieldBatchSize) return;
+        if (fields.Count <= _options.FieldBatchSize) return;
 
-        for (var offset = 0; offset < fields.Count; offset += _options.EffectiveFieldBatchSize)
+        for (var offset = 0; offset < fields.Count; offset += _options.FieldBatchSize)
         {
-            var batch = fields.Skip(offset).Take(_options.EffectiveFieldBatchSize).ToArray();
+            var batch = fields.Skip(offset).Take(_options.FieldBatchSize).ToArray();
             chunks.Add(MakeChunk(
                 ownerKind,
                 ownerId,
                 "field-batch",
-                $"range/{rangeLabel}/fields-{offset / _options.EffectiveFieldBatchSize + 1}",
+                $"{RangePathPrefix}{rangeLabel}/fields-{offset / _options.FieldBatchSize + 1}",
                 rangeLabel,
-                StableUnique(batch.Select(f => f.Name ?? "_")),
-                StableUnique(batch.SelectMany(f => CollectKinds(f.Type))),
+                batch.Select(f => f.Name ?? UnnamedSegment),
+                batch.SelectMany(f => CollectKinds(f.Type)),
                 [.. categories, "field-batch"],
                 hints,
                 string.Join("; ", batch.Select(f => $"{f.Name}: {DescribeType(f.Type)}"))));
         }
     }
 
-    private void VisitNode(
+    private void VisitRange(
         List<ProtocolRagChunk> chunks,
         string ownerKind,
         string ownerId,
         string rangeLabel,
-        ProtodefType type,
-        string path,
+        ProtodefType root,
+        string rootPath,
         string[] ownerCategories,
         string[] ownerHints)
     {
-        // The walk is the shared one; owners only differ in what they record at each node.
-        ProtodefTypeFacts.VisitAll(
-            type,
-            path,
-            SlashChildPath,
-            (node, nodePath, _) =>
+        Walk(root, rootPath, 0);
+
+        (HashSet<string> Fields, HashSet<string> Kinds) Walk(ProtodefType node, string path, int depth)
+        {
+            var fields = new HashSet<string>(StringComparer.Ordinal);
+            var kinds = new HashSet<string>(StringComparer.Ordinal);
+
+            foreach (var (key, child) in node.Children)
+            {
+                var childFacts = Walk(child, SlashChildPath(path, key), depth + 1);
+                if (childFacts.Fields.Count > fields.Count)
+                    (fields, childFacts.Fields) = (childFacts.Fields, fields);
+                fields.UnionWith(childFacts.Fields);
+                if (childFacts.Kinds.Count > kinds.Count)
+                    (kinds, childFacts.Kinds) = (childFacts.Kinds, kinds);
+                kinds.UnionWith(childFacts.Kinds);
+            }
+
+            if (node is ProtodefContainer container)
+                foreach (var field in container.Fields)
+                    if (!string.IsNullOrWhiteSpace(field.Name))
+                        fields.Add(field.Name!);
+
+            kinds.Add(ProtodefTypeFacts.KindName(node));
+
+            if (depth <= NodeVisitMaxDepth)
             {
                 var kind = ProtodefTypeFacts.KindName(node);
-                var fields = StableUnique(CollectFields(node));
-                var kinds = StableUnique(CollectKinds(node));
-                var categories = ProtodefTypeFacts.IsShape(kind)
-                    ? StableUnique([.. ownerCategories, $"has-{kind}"])
-                    : ownerCategories;
 
-                if (ShouldEmitNode(node, nodePath))
+                if (ShouldEmitNode(node, path))
                 {
+                    var categories = ProtodefTypeFacts.IsShape(kind)
+                        ? [.. ownerCategories, $"has-{kind}"]
+                        : ownerCategories;
+
                     chunks.Add(MakeChunk(
                         ownerKind,
                         ownerId,
                         ChunkKind(kind),
-                        nodePath,
+                        path,
                         rangeLabel,
                         fields,
                         kinds,
@@ -221,14 +320,16 @@ public sealed partial class ProtocolRagChunker
                         DescribeType(node)));
                 }
 
-                AddCaseBatches(chunks, ownerKind, ownerId, rangeLabel, node, nodePath, categories, ownerHints);
-            },
-            maxDepth: 128);
+                AddCaseBatches(chunks, ownerKind, ownerId, rangeLabel, node, path, ownerCategories, ownerHints);
+            }
+
+            return (fields, kinds);
+        }
     }
 
     private static string SlashChildPath(string path, string? childKey) =>
         string.IsNullOrWhiteSpace(childKey)
-            ? $"{path}/_"
+            ? $"{path}/{UnnamedSegment}"
             : $"{path}/{EscapePathPart(childKey)}";
 
     private void AddCaseBatches(
@@ -241,12 +342,12 @@ public sealed partial class ProtocolRagChunker
         string[] categories,
         string[] hints)
     {
-        if (type is ProtodefSwitch sw && sw.Fields is not null && sw.Fields.Count > _options.EffectiveCaseBatchSize)
+        if (type is ProtodefSwitch sw && sw.Fields is not null && sw.Fields.Count > _options.CaseBatchSize)
         {
             AddCaseBatches(chunks, ownerKind, ownerId, rangeLabel, "switch-case-batch", path, sw.Fields.Keys, categories, hints);
         }
 
-        if (type is ProtodefMapper mapper && mapper.Mappings.Count > _options.EffectiveCaseBatchSize)
+        if (type is ProtodefMapper mapper && mapper.Mappings.Count > _options.CaseBatchSize)
         {
             AddCaseBatches(
                 chunks,
@@ -273,14 +374,14 @@ public sealed partial class ProtocolRagChunker
         string[] hints)
     {
         var allCases = cases.OrderBy(x => x, StringComparer.Ordinal).ToArray();
-        for (var offset = 0; offset < allCases.Length; offset += _options.EffectiveCaseBatchSize)
+        for (var offset = 0; offset < allCases.Length; offset += _options.CaseBatchSize)
         {
-            var batch = allCases.Skip(offset).Take(_options.EffectiveCaseBatchSize).ToArray();
+            var batch = allCases.Skip(offset).Take(_options.CaseBatchSize).ToArray();
             chunks.Add(MakeChunk(
                 ownerKind,
                 ownerId,
                 chunkKind,
-                $"{path}/cases-{offset / _options.EffectiveCaseBatchSize + 1}",
+                $"{path}/cases-{offset / _options.CaseBatchSize + 1}",
                 rangeLabel,
                 [],
                 [],
@@ -302,27 +403,27 @@ public sealed partial class ProtocolRagChunker
         IEnumerable<string> semanticHints,
         string body)
     {
-        var fieldList = StableUnique(fields);
-        var kindList = StableUnique(kinds);
-        var categoryList = StableUnique(categories);
+        var fieldList = SortedUnique(fields);
+        var kindList = SortedUnique(kinds);
+        var categoryList = SortedUnique(categories);
         var hintList = StableUnique(semanticHints);
-        var normalizedBody = CompactText(body, _options.EffectiveMaxBodyChars);
+        var normalizedBody = CompactText(body, _options.MaxBodyChars);
 
         var text = string.Join("\n", [
-            $"owner: {ownerKind}:{ownerId}",
-            $"chunk: {chunkKind}",
-            $"path: {path}",
-            $"version range: {versionRange}",
+            $"{OwnerHeader}{ownerKind}:{ownerId}",
+            $"{ChunkHeader}{chunkKind}",
+            $"{PathHeader}{path}",
+            $"{VersionRangeHeader}{versionRange}",
             $"fields: {CompactList(fieldList)}",
             $"kinds: {CompactList(kindList)}",
             $"categories: {CompactList(categoryList)}",
             $"semantic hints: {CompactList(hintList)}",
             normalizedBody
         ]);
-        text = EnforceBudget(text);
+        text = text.Length <= _options.MaxTextChars ? text : CompactText(text, _options.MaxTextChars);
 
         var id = $"{ownerKind}:{ownerId}#{path}";
-        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text))).ToLowerInvariant();
+        var hash = ContentHash(ownerKind, ownerId, chunkKind, path, versionRange, CompactText(body, int.MaxValue));
         return new ProtocolRagChunk(
             Id: id,
             OwnerKind: ownerKind,
@@ -335,17 +436,28 @@ public sealed partial class ProtocolRagChunker
             Kinds: kindList,
             Categories: categoryList,
             SemanticHints: hintList,
-            RawPath: $"data/raw/{ownerKind}__{ownerId.Replace('.', '_')}.json",
             TextCharCount: text.Length,
             EstimatedTokenCount: EstimateTokens(text),
             ContentHash: hash);
     }
 
-    private string EnforceBudget(string text)
+    private static string ContentHash(
+        string ownerKind,
+        string ownerId,
+        string chunkKind,
+        string path,
+        string versionRange,
+        string body)
     {
-        var maxChars = Math.Min(_options.EffectiveMaxTextChars, _options.EffectiveMaxEstimatedTokens * 3);
-        if (text.Length <= maxChars) return text;
-        return CompactText(text, maxChars);
+        var canonical = string.Join("\n", [
+            ContentHashFormatVersion,
+            $"{OwnerHeader}{ownerKind}:{ownerId}",
+            $"{ChunkHeader}{chunkKind}",
+            $"{PathHeader}{path}",
+            $"{VersionRangeHeader}{versionRange}",
+            body
+        ]);
+        return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
     }
 
     private static bool ShouldEmitNode(ProtodefType type, string path)
@@ -364,18 +476,24 @@ public sealed partial class ProtocolRagChunker
     private string CompactList(IEnumerable<string> values)
     {
         var clean = StableUnique(values.Where(x => !string.IsNullOrWhiteSpace(x)));
-        if (clean.Length <= _options.EffectiveMaxListItems) return string.Join(", ", clean);
-        return string.Join(", ", clean.Take(_options.EffectiveMaxListItems)) + $", ... +{clean.Length - _options.EffectiveMaxListItems}";
+        if (clean.Length <= _options.MaxListItems) return string.Join(", ", clean);
+        return string.Join(", ", clean.Take(_options.MaxListItems)) + $", ... +{clean.Length - _options.MaxListItems}";
     }
 
     private static string CompactText(string value, int maxChars)
     {
         value = Whitespace().Replace(value, " ").Trim();
+
+        if (maxChars <= 0) return string.Empty;
         if (value.Length <= maxChars) return value;
-        return value[..Math.Max(0, maxChars - 16)].TrimEnd() + " ... [truncated]";
+
+        const string suffix = " ... [truncated]";
+        if (maxChars <= suffix.Length) return value[..maxChars];
+
+        return value[..(maxChars - suffix.Length)].TrimEnd() + suffix;
     }
 
-    private static int EstimateTokens(string text) => (int)Math.Ceiling(text.Length / 3.0);
+    private static int EstimateTokens(string text) => (text.Length + 2) / 3;
 
     private static string DescribeType(ProtodefType type)
     {
@@ -383,7 +501,7 @@ public sealed partial class ProtocolRagChunker
         return type switch
         {
             ProtodefContainer container =>
-                $"container fields={string.Join(", ", container.Fields.Select(f => $"{f.Name}:{ProtodefTypeFacts.KindName(f.Type)}"))}",
+                $"container fields={string.Join(", ", container.Fields.OrderBy(f => f.Name ?? "", StringComparer.Ordinal).Select(f => $"{f.Name}:{ProtodefTypeFacts.KindName(f.Type)}"))}",
             ProtodefSwitch sw =>
                 $"switch compareTo={sw.CompareTo} cases={DescribeCases(sw.Fields?.Keys)} default={sw.Default is not null}",
             ProtodefMapper mapper =>
@@ -405,24 +523,12 @@ public sealed partial class ProtocolRagChunker
     private static string DescribeCases(IEnumerable<string>? cases)
     {
         if (cases is null) return "";
-        var values = cases.Take(32).ToArray();
+        var values = cases.OrderBy(x => x, StringComparer.Ordinal).Take(32).ToArray();
         return string.Join(", ", values);
     }
 
     private static string DescribeNullable(ProtodefType? type) =>
         type is null ? "null" : ProtodefTypeFacts.KindName(type);
-
-    private static IEnumerable<string> CollectFields(ProtodefType type)
-    {
-        if (type is ProtodefContainer container)
-            foreach (var field in container.Fields)
-                if (!string.IsNullOrWhiteSpace(field.Name))
-                    yield return field.Name!;
-
-        foreach (var (_, child) in type.Children)
-        foreach (var field in CollectFields(child))
-            yield return field;
-    }
 
     private static IEnumerable<string> CollectKinds(ProtodefType type)
     {
@@ -433,7 +539,7 @@ public sealed partial class ProtocolRagChunker
     }
 
     private static string[] ClassifyCategories(
-        Dictionary<ProtocolRange, ProtodefType?> history,
+        IReadOnlyDictionary<ProtocolRange, ProtodefType?> history,
         string[] fields,
         string[] kinds)
     {
@@ -454,7 +560,7 @@ public sealed partial class ProtocolRagChunker
         if (kinds.Any(kind => kind.Contains("slot", StringComparison.OrdinalIgnoreCase)))
             categories.Add("has-slot");
 
-        return StableUnique(categories);
+        return [.. categories];
     }
 
     private static string[] ClassifySemantic(string ownerId, string[] fields, string[] kinds)
@@ -463,8 +569,9 @@ public sealed partial class ProtocolRagChunker
         var haystack = string.Join(" ", [ownerId, .. fields, .. kinds]).ToLowerInvariant();
         var hints = new List<string>();
 
-        if (ownerId.Contains("resource_pack", StringComparison.OrdinalIgnoreCase) ||
-            (fieldSet.Contains("url") && fieldSet.Contains("hash")))
+        var isResourcePack = ownerId.Contains("resource_pack", StringComparison.OrdinalIgnoreCase) ||
+                             (fieldSet.Contains("url") && fieldSet.Contains("hash"));
+        if (isResourcePack)
             hints.Add("resource-pack");
         if (ownerId.Contains("chat", StringComparison.OrdinalIgnoreCase) || haystack.Contains("signature"))
             hints.Add("chat");
@@ -483,20 +590,24 @@ public sealed partial class ProtocolRagChunker
     private static bool ContainsAny(string value, params string[] needles) =>
         needles.Any(value.Contains);
 
-    private static string[] StableUnique(IEnumerable<string> values)
+    private static string[] SortedUnique(IEnumerable<string> values) =>
+        values.Distinct(StringComparer.Ordinal).OrderBy(x => x, StringComparer.Ordinal).ToArray();
+
+    private static string[] StableUnique(IEnumerable<string> values) =>
+        values.Distinct(StringComparer.Ordinal).ToArray();
+
+    private static ProtocolRagOwnerKind ParseOwnerKind(string kind)
     {
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        var result = new List<string>();
-        foreach (var value in values)
-            if (seen.Add(value))
-                result.Add(value);
-        return result.ToArray();
+        if (kind is not null && OwnerKinds.TryGetValue(kind, out var parsed))
+            return parsed;
+
+        throw new ArgumentException($"Unknown chunk kind '{kind}'. Valid values: all, packet, type.", nameof(kind));
     }
 
     private static bool MatchesFilter(string value, string? filter)
     {
         if (string.IsNullOrWhiteSpace(filter)) return true;
-        var tokens = filter.Split('|', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var tokens = filter.Split(FilterTokenSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         return tokens.All(token => value.Contains(token, StringComparison.OrdinalIgnoreCase));
     }
 

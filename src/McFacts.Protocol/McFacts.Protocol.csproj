@@ -3,10 +3,6 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Humanizer" Version="3.0.10" />
-  </ItemGroup>
-
-  <ItemGroup>
     <ProjectReference Include="..\McFacts.ProtoCore\McFacts.ProtoCore.csproj" />
   </ItemGroup>
 

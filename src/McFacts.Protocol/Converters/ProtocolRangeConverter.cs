@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using McFacts.Protocol.Repository;
@@ -7,8 +8,6 @@ namespace McFacts.Protocol.Converters;
 
 public sealed class ProtocolRangeJsonConverter : JsonConverter<ProtocolRange>
 {
-    // ---------- VALUE ----------
-
     public override ProtocolRange Read(
         ref Utf8JsonReader reader,
         Type typeToConvert,
@@ -28,8 +27,6 @@ public sealed class ProtocolRangeJsonConverter : JsonConverter<ProtocolRange>
         writer.WriteStringValue(value.ToString());
     }
 
-    // ---------- DICTIONARY KEY ----------
-
     public override ProtocolRange ReadAsPropertyName(
         ref Utf8JsonReader reader,
         Type typeToConvert,
@@ -46,8 +43,6 @@ public sealed class ProtocolRangeJsonConverter : JsonConverter<ProtocolRange>
         writer.WritePropertyName(value.ToString());
     }
 
-    // ---------- SHARED PARSER ----------
-
     private static ProtocolRange Parse(string text)
     {
         if (string.IsNullOrWhiteSpace(text))
@@ -55,7 +50,7 @@ public sealed class ProtocolRangeJsonConverter : JsonConverter<ProtocolRange>
 
         if (!text.Contains('-'))
         {
-            if (!int.TryParse(text, out var v))
+            if (!TryParseVersion(text, out var v))
                 throw new JsonException($"Invalid ProtocolRange: {text}");
 
             return new ProtocolRange(v, v);
@@ -63,10 +58,13 @@ public sealed class ProtocolRangeJsonConverter : JsonConverter<ProtocolRange>
 
         var parts = text.Split('-', 2);
         if (parts.Length != 2
-            || !int.TryParse(parts[0], out var from)
-            || !int.TryParse(parts[1], out var to))
+            || !TryParseVersion(parts[0], out var from)
+            || !TryParseVersion(parts[1], out var to))
             throw new JsonException($"Invalid ProtocolRange: {text}");
 
         return new ProtocolRange(from, to);
     }
+
+    private static bool TryParseVersion(string text, out int version) =>
+        int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out version);
 }

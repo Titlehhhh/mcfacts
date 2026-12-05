@@ -11,8 +11,6 @@ query behavior, schema serialization, graph data, stats, and complexity scoring 
 - Expose read-only queries through `ProtocolQueryService`.
 - Serialize schemas through `ProtocolSchemaSerializer`.
 - Build graph data through `ProtocolGraphBuilder`.
-- Precompute and restore the whole model through `ProtocolModelCache`; a cache miss must fall
-  back to the normal build and never change an answer.
 
 ## Rules
 

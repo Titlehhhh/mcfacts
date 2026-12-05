@@ -7,13 +7,8 @@ public sealed class ProtodefVoid : ProtodefType
         return "void";
     }
 
-    public override string? GetClrType()
-    {
-        return "void";
-    }
-
     public override object Clone()
     {
-        return new ProtodefVoid();
+        return FinishClone(new ProtodefVoid(), this);
     }
 }

@@ -45,12 +45,33 @@ Install as a local/global tool (build output only — the package is not publish
 
 ```powershell
 dotnet pack src/McFacts.Cli -c Release
-dotnet tool install --global --prerelease --add-source ./artifacts/packages mcfacts
+dotnet tool install --global --add-source ./artifacts/packages mcfacts
 mcfacts versions --data ../minecraft-data --format toon
 ```
 
-`--prerelease` is needed because the version (`0.1.0-alpha.1`) is a prerelease; pin it with
-`--version 0.1.0-alpha.1` instead if you prefer.
+## Releases
+
+Every `v*` tag runs `.github/workflows/release.yml`: it verifies the build and tests, packs
+the tool for all five RIDs on matching runners, and attaches the packages to a GitHub
+Release. Release assets:
+
+- `mcfacts.<version>.nupkg` — the pointer package, for `dotnet tool install`;
+- `mcfacts.<rid>.<version>.nupkg` — the self-contained package for one platform;
+- `mcfacts-<rid>.zip` / `mcfacts-<rid>.tar.gz` — the same native binary, unpacked, for use
+  without the .NET tool infrastructure.
+
+Install from a downloaded pointer package:
+
+```powershell
+dotnet tool install --global --add-source . --version 1.0.0 mcfacts
+```
+
+To cut a release, bump `<Version>` in `Directory.Build.props`, commit, and push a tag:
+
+```powershell
+git tag v1.0.0
+git push origin v1.0.0
+```
 
 ## Packaging: pointer package plus RID packages
 
@@ -98,15 +119,15 @@ also answers `<command> --help`. At a glance:
 | `packets`, `types`, `native-types`, `types-by-kind` | What exists, optionally filtered, grouped by kind |
 | `packet`, `type` | The schema of one packet or type in every protocol range it exists in |
 | `usage`, `users`, `deps` | Who uses a target, and what a packet or type depends on |
-| `composition` | The named types a packet is composed of |
+| `composition` | The ProtoDef kinds and named type ids a packet is composed of |
 | `ids` | Numeric wire ids of one packet, or of every packet at one protocol version |
 | `chunks` | Deterministic RAG text chunks built from packets and types |
 | `stats`, `versions`, `entity-types` | Counts, protocol-number-to-release mapping, entity registries |
 | `order`, `graph` | Type build order and the packet/type dependency graph |
 | `validate` | Data-integrity check: problems on stderr, exit code 5 |
-| `data build-cache` | Precompute the model next to a checkout |
 
-Every command takes `--data <checkout root>` and `--format json|toon` (default `json`).
+Every command takes `--data <checkout root>`. Every command except `validate` takes
+`--format json|toon` (default `json`); `validate` writes diagnostics, not a payload.
 
 Exit codes: `0` ok, `1` unexpected error, `2` invalid args, `3` not found,
 `4` data load error, `5` data validation failed.
@@ -114,21 +135,6 @@ Exit codes: `0` ok, `1` unexpected error, `2` invalid args, `3` not found,
 An invalid option value — `--format`, `--kind`, `--pv`, `--top`, `--max-chars`, or a missing
 argument — is invalid args (`2`), never a data error: the CLI checks the request before it
 touches the checkout.
-
-## Precomputed model cache
-
-Parsing every `protocol.json` and rebuilding the versioned type histories is the expensive part
-of a run. `mcfacts data build-cache --data <checkout root>` stores that model once in
-`<checkout root>/.mcfacts/model-v<format>-<fingerprint>.bin` (about 0.6 MB); every later
-command reads it instead of parsing the data again, which roughly halves `stats` and a third of
-`packet`/`ids`.
-
-The cache is optional and local to the checkout: it is never part of the tool package and
-nothing requires it. A missing, unreadable, corrupt or stale file only costs a normal load. The
-file name carries a fingerprint of `dataPaths.json`, the size and modification time of every
-in-range `protocol.json`, and the protocol-number-to-file mapping, so editing the data (or
-switching to another checkout) invalidates it automatically; run `data build-cache` again to
-rebuild it.
 
 ## Layout
 

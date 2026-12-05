@@ -7,49 +7,36 @@ using Protodef.Enumerable;
 
 namespace McFacts.Protocol.Complexity;
 
-/// <summary>
-/// Computes a structural complexity score for a packet based on its version history.
-/// Used for model-tier routing: simple packets → cheap model, complex → strong model.
-///
-/// Scoring:
-///   +10  per non-null version range   (each range = one code path)
-///   +2   per field in the largest range
-///   +15  if any array detected         (any array, including simple)
-///   +20  if any nested array detected  (array of array — on top of +15)
-///   +5   if any mapper detected        (enum-like type)
-///   +15  if any switch detected        (complex branching)
-///   +10  if any option detected        (nullable field)
-///   +15  per type conflict             (same field name, different type across ranges)
-///
-/// Tiny tier threshold guide (default 22):
-///   1 range + ≤5 primitive fields + no array/switch = 10 + 10 = 20  → tiny ✓
-///   1 range + 1 option + ≤1 field                   = 10 + 2 + 10 = 22 → tiny ✓
-///   1 range + any array                              = 10 + N + 15 = 25+ → easy
-/// Easy band upper bound guide (default 35):
-///   1 range + any array + a couple of fields         = 10 + 4 + 15 = 29 → easy ✓
-///   2 ranges + a few fields                          = 20 + 12 = 32    → easy ✓
-///   two ranges with arrays/switches                  = 40+             → medium/heavy
-/// </summary>
 public static class PacketComplexityScorer
 {
-    public static int Compute(Dictionary<ProtocolRange, ProtodefType?> history)
+    private const int RangeWeight = 10;
+    private const int FieldWeight = 2;
+    private const int ArrayWeight = 15;
+    private const int NestedArrayWeight = 20;
+    private const int MapperWeight = 5;
+    private const int SwitchWeight = 15;
+    private const int OptionWeight = 10;
+    private const int TypeConflictWeight = 15;
+
+    public static int Compute(IReadOnlyDictionary<ProtocolRange, ProtodefType?> history)
     {
         var nonNull = history.Where(kv => kv.Value is not null).ToList();
         if (nonNull.Count == 0) return 0;
 
         int score = 0;
 
-        // 1. Each range = one switch branch
-        score += nonNull.Count * 10;
+        score += nonNull.Count * RangeWeight;
 
-        // 2. Fields in the heaviest range
         var maxFields = nonNull
-            .Select(kv => kv.Value is ProtodefContainer c ? c.Fields.Count : 0)
+            .Select(kv => CountFields(kv.Value!))
             .DefaultIfEmpty(0).Max();
-        score += maxFields * 2;
+        score += maxFields * FieldWeight;
 
-        // 3. Special type features
-        bool hasMapper = false, hasSwitch = false, hasOption = false, hasArray = false, hasNestedArray = false;
+        var hasMapper = false;
+        var hasSwitch = false;
+        var hasOption = false;
+        var hasArray = false;
+        var hasNestedArray = false;
         foreach (var (_, type) in nonNull)
         {
             hasMapper      |= HasType<ProtodefMapper>(type!);
@@ -59,17 +46,26 @@ public static class PacketComplexityScorer
             hasNestedArray |= HasNestedArray(type!);
         }
 
-        if (hasArray)       score += 15;
-        if (hasNestedArray) score += 20;
-        if (hasMapper)      score += 5;
-        if (hasSwitch)      score += 15;
-        if (hasOption)      score += 10;
+        if (hasArray)       score += ArrayWeight;
+        if (hasNestedArray) score += NestedArrayWeight;
+        if (hasMapper)      score += MapperWeight;
+        if (hasSwitch)      score += SwitchWeight;
+        if (hasOption)      score += OptionWeight;
 
-        // 4. Type conflicts between ranges (same field, different type)
-        score += CountTypeConflicts(nonNull) * 15;
+        score += CountTypeConflicts(nonNull) * TypeConflictWeight;
 
         return score;
     }
+
+    private static int CountFields(ProtodefType type) => type switch
+    {
+        ProtodefContainer container => container.Fields.Sum(CountField),
+        ProtodefSwitch sw => sw.Children.Sum(child => CountFields(child.Value)),
+        _ => 0
+    };
+
+    private static int CountField(ProtodefContainerField field) =>
+        (field.IsAnon ? 0 : 1) + CountFields(field.Type);
 
     private static bool HasType<T>(ProtodefType type) where T : ProtodefType
     {
@@ -115,9 +111,6 @@ public static class PacketComplexityScorer
             });
     }
 
-    // Рекурсивно собирает именованные поля из типа.
-    // Анонимные поля (anon:true) разворачиваются: рекурсия идёт в их тип.
-    // Тип анон-поля может быть любым: container, switch, array, примитив и т.д.
     private static Dictionary<string, ProtodefType> ExtractNamedFields(ProtodefType type)
     {
         var result = new Dictionary<string, ProtodefType>();
@@ -142,7 +135,6 @@ public static class PacketComplexityScorer
             foreach (var (_, caseType) in sw.Children)
                 ExtractNamedFieldsInto(caseType, result);
         }
-        // Array, primitives и прочие типы — именованных полей не содержат
     }
 }
 

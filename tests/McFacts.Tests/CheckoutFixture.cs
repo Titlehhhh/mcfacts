@@ -3,10 +3,6 @@ using System.IO;
 
 namespace McFacts.Tests;
 
-/// <summary>
-/// A throwaway <c>minecraft-data</c> checkout on disk: a root folder with a <c>data/</c> child,
-/// an optional <c>dataPaths.json</c>, and per-version <c>version.json</c> files.
-/// </summary>
 internal sealed class CheckoutFixture : IDisposable
 {
     internal CheckoutFixture()
@@ -24,11 +20,17 @@ internal sealed class CheckoutFixture : IDisposable
 
     internal string DataPath { get; }
 
-    /// <summary>Writes <c>dataPaths.json</c> with one PC entry per given version name.</summary>
     internal CheckoutFixture WithPcVersions(params string[] minecraftVersions) =>
         WithPcVersions(700, minecraftVersions);
 
-    /// <summary>Writes <c>dataPaths.json</c> with one PC entry per given version name.</summary>
+    internal CheckoutFixture WithProtocol(string minecraftVersion, string protocolJson)
+    {
+        var directory = Path.Combine(DataPath, "pc", minecraftVersion);
+        Directory.CreateDirectory(directory);
+        File.WriteAllText(Path.Combine(directory, "protocol.json"), protocolJson);
+        return this;
+    }
+
     internal CheckoutFixture WithPcVersions(int firstProtocol, params string[] minecraftVersions)
     {
         var entries = new System.Collections.Generic.List<string>();

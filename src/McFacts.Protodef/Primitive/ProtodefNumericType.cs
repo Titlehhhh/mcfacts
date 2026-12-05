@@ -23,13 +23,8 @@ public sealed class ProtodefNumericType : ProtodefType
         return ProtodefName;
     }
 
-    public override string? GetClrType()
-    {
-        return NetName;
-    }
-
     public override object Clone()
     {
-        return new ProtodefNumericType(NetName, ProtodefName, Signed, Order);
+        return FinishClone(new ProtodefNumericType(NetName, ProtodefName, Signed, Order), this);
     }
 }

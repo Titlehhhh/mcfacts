@@ -1,9 +1,10 @@
-﻿namespace Protodef.Enumerable;
+using System.Diagnostics.CodeAnalysis;
+
+namespace Protodef.Enumerable;
 
 public class ProtodefSwitch : ProtodefType
 {
-    //TODO path parser
-    public string CompareTo { get; set; }
+    public required string CompareTo { get; set; }
 
     public string? CompareToValue { get; set; }
 
@@ -15,10 +16,7 @@ public class ProtodefSwitch : ProtodefType
     {
     }
 
-    /// <summary>
-    /// Copies every field. A clone is what the graph/usage/RAG walkers scan, so a dropped field
-    /// silently changes the JSON they emit.
-    /// </summary>
+    [SetsRequiredMembers]
     protected ProtodefSwitch(ProtodefSwitch other)
     {
         CompareTo = other.CompareTo;
@@ -27,54 +25,60 @@ public class ProtodefSwitch : ProtodefType
             kv => kv.Key,
             kv => (ProtodefType)kv.Value.Clone());
         Default = (ProtodefType?)other.Default?.Clone();
-
-        if (Default is not null)
-            Default.Parent = this;
-        if (Fields is not null)
-            foreach (var field in Fields)
-                field.Value.Parent = this;
     }
 
     protected override IEnumerable<KeyValuePair<string?, ProtodefType>> ChildrenImpl
     {
         get
         {
-            if (Fields is null)
-                yield break;
-            
-            foreach (var item in Fields)
-                yield return new KeyValuePair<string?, ProtodefType>(item.Key, item.Value);
+            if (Fields is not null)
+            {
+                foreach (var item in Fields)
+                    yield return new KeyValuePair<string?, ProtodefType>(item.Key, item.Value);
+            }
+
             if (Default is not null)
                 yield return new KeyValuePair<string?, ProtodefType>("default", Default);
         }
     }
-    
+
     public override bool TryReplaceChild(string? key, ProtodefType oldChild, ProtodefType newChild)
     {
-        base.TryReplaceChild(key, oldChild, newChild);
+        ArgumentNullException.ThrowIfNull(newChild);
+
+        var candidates = new List<KeyValuePair<string?, ProtodefType>>();
+        var isDefault = new List<bool>();
+
         if (Fields is not null)
         {
-            foreach (var kv in Fields)
+            foreach (var item in Fields)
             {
-                if (ReferenceEquals(kv.Value, oldChild) || kv.Key == key)
-                {
-                    Fields[kv.Key] = newChild;
-                    return true;
-                }
+                candidates.Add(new KeyValuePair<string?, ProtodefType>(item.Key, item.Value));
+                isDefault.Add(false);
             }
         }
 
-        if (ReferenceEquals(Default, oldChild) || key == "default")
+        if (Default is not null)
         {
-            Default = newChild;
-            return true;
+            candidates.Add(new KeyValuePair<string?, ProtodefType>("default", Default));
+            isDefault.Add(true);
         }
 
-        return false;
+        if (!TrySelectChild(key, oldChild, candidates, out var matchedKey))
+            return false;
+
+        var index = candidates.FindIndex(c => c.Key == matchedKey && ReferenceEquals(c.Value, oldChild));
+        DetachChild(oldChild);
+        if (isDefault[index])
+            Default = newChild;
+        else
+            Fields![matchedKey!] = newChild;
+        AttachChild(newChild, matchedKey);
+        return true;
     }
 
     public override object Clone()
     {
-        return new ProtodefSwitch(this);
+        return FinishClone(new ProtodefSwitch(this), this);
     }
 }

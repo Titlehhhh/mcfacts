@@ -1,29 +1,29 @@
-﻿namespace Protodef;
+using System.Diagnostics.CodeAnalysis;
+
+namespace Protodef;
 
 public sealed class ProtodefLoop : ProtodefType
 {
     public ProtodefLoop()
     {
-        
     }
 
+    [SetsRequiredMembers]
     private ProtodefLoop(ProtodefLoop other)
     {
         LoopName = other.LoopName;
         EndValue = other.EndValue;
         Type = (ProtodefType)other.Type.Clone();
-        Type.Parent = this;
     }
 
-    public string LoopName { get; set; }
-    
-    private ProtodefType _type;
+    public required string LoopName { get; set; }
+
     public uint EndValue { get; set; }
 
-    public ProtodefType Type
+    public required ProtodefType Type
     {
-        get => _type;
-        set => _type = value ?? throw new ArgumentNullException("value");
+        get;
+        set => field = value ?? throw new ArgumentNullException("value");
     }
 
     protected override IEnumerable<KeyValuePair<string?, ProtodefType>> ChildrenImpl
@@ -33,21 +33,21 @@ public sealed class ProtodefLoop : ProtodefType
             yield return new KeyValuePair<string?, ProtodefType>("type", Type);
         }
     }
-    
+
     public override bool TryReplaceChild(string? key, ProtodefType oldChild, ProtodefType newChild)
     {
-        base.TryReplaceChild(key, oldChild, newChild);
-        if (ReferenceEquals(Type, oldChild) || key == "type")
-        {
-            Type = newChild;
-            return true;
-        }
+        ArgumentNullException.ThrowIfNull(newChild);
+        if (!TrySelectChild(key, oldChild, Children, out var matchedKey))
+            return false;
 
-        return false;
+        DetachChild(oldChild);
+        Type = newChild;
+        AttachChild(newChild, matchedKey);
+        return true;
     }
 
     public override object Clone()
     {
-        return new ProtodefLoop(this);
+        return FinishClone(new ProtodefLoop(this), this);
     }
 }

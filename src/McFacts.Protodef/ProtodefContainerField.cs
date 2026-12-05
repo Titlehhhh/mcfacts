@@ -2,7 +2,7 @@
 
 namespace Protodef;
 
-public sealed class ProtodefContainerField
+public sealed class ProtodefContainerField : IEquatable<ProtodefContainerField>
 {
     public ProtodefContainerField(bool? anon, string? name, ProtodefType type)
     {
@@ -17,7 +17,7 @@ public sealed class ProtodefContainerField
 
     public string? Name { get; }
 
-    public ProtodefType Type { get; set; }
+    public ProtodefType Type { get; internal set; }
 
     public bool IsAnon => Anon == true;
 
@@ -25,28 +25,24 @@ public sealed class ProtodefContainerField
     {
         var clone = new ProtodefContainerField(Anon, Name, (ProtodefType)Type.Clone());
         clone.WireIndex = WireIndex;
-        clone.Type.Parent = null; // или назначишь позже в OnDeserialized
         return clone;
     }
 
-    public override bool Equals(object? obj)
+    public bool Equals(ProtodefContainerField? other)
     {
-        return obj is ProtodefContainerField other && Equals(this, other);
+        if (ReferenceEquals(this, other)) return true;
+        if (other is null) return false;
+        return WireIndex == other.WireIndex
+            && Anon == other.Anon
+            && Name == other.Name
+            && ProtodefTypeStructuralComparer.Instance.Equals(Type, other.Type);
     }
+
+    public override bool Equals(object? obj) => Equals(obj as ProtodefContainerField);
 
     public override int GetHashCode()
     {
-        return HashCode.Combine(Anon, Name, ProtodefTypeStructuralComparer.Instance.GetHashCode(Type));
-    }
-
-    private static bool Equals(ProtodefContainerField? a, ProtodefContainerField? b)
-    {
-        if (ReferenceEquals(a, b)) return true;
-        if (a is null) return false;
-        if (b is null) return false;
-
-        return a.Anon == b.Anon
-               && a.Name == b.Name
-               && ProtodefTypeStructuralComparer.Instance.Equals(a.Type, b.Type);
+        var typeHash = Type is null ? 0 : ProtodefTypeStructuralComparer.Instance.GetHashCode(Type);
+        return HashCode.Combine(WireIndex, Anon, Name, typeHash);
     }
 }

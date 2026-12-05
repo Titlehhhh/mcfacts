@@ -23,10 +23,10 @@ public class ProtodefProtocol : ProtodefType
             .ToDictionary();
     }
 
-    public ProtodefType FindType(string typeName, IEqualityComparer<string>? comparer = null)
+    public ProtodefType FindType(string typeName)
     {
-        if (TryFindType(typeName, comparer, out var type)) 
-            return type!;
+        if (TryFindType(typeName, out var type) && type is not null)
+            return type;
         throw new KeyNotFoundException($"Type '{typeName}' not found");
     }
 
@@ -35,52 +35,68 @@ public class ProtodefProtocol : ProtodefType
         get
         {
             foreach (var kv in Types)
+            {
+                if (kv.Value is null) continue;
                 yield return new KeyValuePair<string?, ProtodefType>(kv.Key, kv.Value);
-            
+            }
+
             foreach (var kv in Namespaces)
+            {
+                if (kv.Value is null) continue;
                 yield return new KeyValuePair<string?, ProtodefType>(kv.Key, kv.Value);
+            }
         }
     }
 
     public override bool TryReplaceChild(string? key, ProtodefType oldChild, ProtodefType newChild)
     {
-         base.TryReplaceChild(key, oldChild, newChild);
-        
-         if (key != null && Types.TryGetValue(key, out var t) && ReferenceEquals(t, oldChild))
-         {
-             Types[key] = newChild;
-             return true;
-         }
+        ArgumentNullException.ThrowIfNull(newChild);
 
-         foreach (var kv in Types)
-         {
-             if (ReferenceEquals(kv.Value, oldChild))
-             {
-                 Types[kv.Key] = newChild;
-                 return true;
-             }
-         }
+        var candidates = new List<KeyValuePair<string?, ProtodefType>>();
+        var isNamespace = new List<bool>();
 
-         return false;
+        foreach (var kv in Types)
+        {
+            if (kv.Value is null) continue;
+            candidates.Add(new KeyValuePair<string?, ProtodefType>(kv.Key, kv.Value));
+            isNamespace.Add(false);
+        }
+
+        foreach (var kv in Namespaces)
+        {
+            candidates.Add(new KeyValuePair<string?, ProtodefType>(kv.Key, kv.Value));
+            isNamespace.Add(true);
+        }
+
+        if (!TrySelectChild(key, oldChild, candidates, out var matchedKey))
+            return false;
+
+        var index = candidates.FindIndex(c => c.Key == matchedKey && ReferenceEquals(c.Value, oldChild));
+        if (isNamespace[index] && newChild is not ProtodefNamespace)
+            return false;
+
+        DetachChild(oldChild);
+        if (isNamespace[index])
+            Namespaces[matchedKey!] = (ProtodefNamespace)newChild;
+        else
+            Types[matchedKey!] = newChild;
+        AttachChild(newChild, matchedKey);
+        return true;
     }
 
-
-    public bool TryFindType(string typeName, IEqualityComparer<string>? comparer, out ProtodefType? type)
+    public bool TryFindType(string typeName, out ProtodefType? type)
     {
         if (Types is null)
             throw new InvalidOperationException("Types dictionary is null");
         if (Namespaces is null)
             throw new InvalidOperationException("Namespaces dictionary is null");
-        
-        var types = GetDict(Types, comparer);
 
-        if (types.TryGetValue(typeName, out type))
+        if (Types.TryGetValue(typeName, out type) && type is not null)
             return true;
 
         foreach (var ns in EnumerateNamespaces())
         {
-            types = GetDict(ns.Types, comparer);
-            if (types.TryGetValue(typeName, out type))
+            if (ns.Types.TryGetValue(typeName, out type) && type is not null)
                 return true;
         }
 
@@ -88,84 +104,54 @@ public class ProtodefProtocol : ProtodefType
         return false;
     }
 
-    public bool TryFindType(string typeName, out ProtodefType? type)
-    {
-        return TryFindType(typeName, null, out type);
-    }
-
-    private static Dictionary<string, ProtodefType> GetDict(Dictionary<string, ProtodefType> original,
-        IEqualityComparer<string>? comparer)
-    {
-        if (comparer is null)
-            return original;
-        return new Dictionary<string, ProtodefType>(original, comparer);
-    }
-
     public IEnumerable<KeyValuePair<string, ProtodefType>> EnumerateTypes()
     {
         foreach (var kv in Types)
-            yield return kv;
-        foreach (var ns in EnumerateNamespaces())
         {
-            foreach (var item in ns.Types)
-            {
-                if (item.Value is null)
-                    throw new InvalidOperationException($"Namespace '{ns.Fullname}' has null type '{item.Key}'");
-                yield return 
-                    new KeyValuePair<string, ProtodefType>(item.Key, item.Value!);
-            }
+            if (kv.Value is null) continue;
+            yield return kv;
         }
+
+        var concreteNamespaces = EnumerateNamespaces()
+            .SelectMany(ns => ns.Types.Where(item => item.Value is not null));
+
+        foreach (var item in concreteNamespaces)
+            yield return item;
     }
     
-    public IEnumerable<ProtodefType> GetAllTypes()
-    {
-        foreach (var item in Types)
-            yield return item.Value;
-
-        foreach (var ns in EnumerateNamespaces())
-        {
-            foreach (var item in ns.Types)
-            {
-                if (item.Value is null)
-                    throw new InvalidOperationException($"Namespace '{ns.Fullname}' has null type '{item.Key}'");
-                yield return item.Value;
-            }
-        }
-    }
-
     public Dictionary<string, ProtodefType> Types { get; set; }
 
     public Dictionary<string, ProtodefNamespace> Namespaces { get; }
 
     public override object Clone()
     {
-        return new ProtodefProtocol(this);
+        return FinishClone(new ProtodefProtocol(this), this);
     }
 
-    public ProtodefNamespace this[string path]
+    public ProtodefType? this[string path] => GetTypeByPath(path);
+
+    public bool TryGetType(string path, out ProtodefType? type)
     {
-        get
+        type = GetTypeByPath(path);
+        return type is not null;
+    }
+
+    public ProtodefType? GetTypeByPath(string path)
+    {
+        if (string.IsNullOrEmpty(path)) return null;
+
+        var segments = path.Split('.');
+        if (!Namespaces.TryGetValue(segments[0], out var ns)) return null;
+
+        ProtodefType? current = ns;
+        for (var i = 1; i < segments.Length; i++)
         {
-            var paths = path.Split(".");
-
-            if (paths.Length == 1)
-            {
-                return Namespaces[path];
-            }
-
-            var f = paths.First();
-
-
-            ProtodefNamespace ns = Namespaces[f];
-
-            for (int i = 1; i < paths.Length; i++)
-            {
-                string item = paths[i];
-                ns = (ProtodefNamespace)ns.Types[item];
-            }
-
-            return ns;
+            if (string.IsNullOrEmpty(segments[i])) return null;
+            if (current is not ProtodefNamespace owner) return null;
+            if (!owner.Types.TryGetValue(segments[i], out current) || current is null) return null;
         }
+
+        return current;
     }
 
     public static ProtodefProtocol Deserialize(string json, string? sourcePath = null)
@@ -180,31 +166,18 @@ public class ProtodefProtocol : ProtodefType
         {
             if (item.Name == "types")
             {
-                if (item.Value.ValueKind != JsonValueKind.Object)
-                    throw new JsonException("The 'types' section must be an object.");
+                ParseGlobalTypes(item.Value, sourcePath, types);
+                continue;
+            }
 
-                foreach (var prop in item.Value.EnumerateObject())
-                {
-                    try
-                    {
-                        types[prop.Name] = ProtodefJsonReader.ReadType(prop.Value, sourcePath);
-                    }
-                    catch (Exception e)
-                    {
-                        throw new JsonException($"Failed to deserialize type '{prop.Name}'", e);
-                    }
-                }
-            }
-            else
-            {
-                var namespaceObj = ParseNamespace(item.Value, sourcePath);
-                namespaces[item.Name] = namespaceObj;
-            }
+            var namespaceObj = ParseNamespace(item.Value, sourcePath, item.Name);
+            namespaces[item.Name] = namespaceObj;
         }
 
         var protocol = new ProtodefProtocol(types, namespaces);
         foreach (var item in namespaces)
         {
+            if (item.Value is null) continue;
             item.Value.ParentName = item.Key;
             item.Value.Parent = protocol;
             item.Value.OnDeserialized();
@@ -212,60 +185,79 @@ public class ProtodefProtocol : ProtodefType
 
         foreach (var item in types)
         {
+            if (item.Value is null) continue;
             item.Value.ParentName = item.Key;
             item.Value.Parent = protocol;
             item.Value.OnDeserialized();
         }
 
-        FixParents(protocol);
         return protocol;
     }
 
-    private static void FixParents(ProtodefType root)
+    private static void ParseGlobalTypes(
+        JsonElement value,
+        string? sourcePath,
+        Dictionary<string, ProtodefType> types)
     {
-        foreach (var item in root.Children)
+        if (value.ValueKind != JsonValueKind.Object)
+            throw new JsonException("The 'types' section must be an object.");
+
+        foreach (var prop in value.EnumerateObject())
         {
-            var child = item.Value;
-            child.Parent = root;
-            child.ParentName = item.Key;
-            FixParents(child);
+            try
+            {
+                types[prop.Name] = ProtodefJsonReader.ReadType(prop.Value, sourcePath, prop.Name);
+            }
+            catch (Exception e)
+            {
+                throw new JsonException($"Failed to deserialize type '{prop.Name}'", e);
+            }
         }
     }
 
-    private static ProtodefNamespace ParseNamespace(JsonElement element, string? sourcePath)
+    private static ProtodefNamespace ParseNamespace(JsonElement element, string? sourcePath, string path)
     {
-        if (element.ValueKind == JsonValueKind.Object)
-        {
-            var types = new Dictionary<string, ProtodefType>();
-            foreach (var item in element.EnumerateObject())
-            {
-                if (item.NameEquals("types"))
-                {
-                    types = ParseTypeDictionary(item.Value, sourcePath);
-                    break;
-                }
+        if (element.ValueKind != JsonValueKind.Object)
+            throw new JsonException("Invalid namespace format.");
 
-                var namespaceObj = ParseNamespace(item.Value, sourcePath);
-                types[item.Name] = namespaceObj;
-                namespaceObj.OnDeserialized();
+        var types = new Dictionary<string, ProtodefType>();
+        foreach (var item in element.EnumerateObject())
+        {
+            if (item.NameEquals("types"))
+            {
+                ParseTypeDictionaryInto(item.Value, sourcePath, path, types);
+                continue;
             }
 
-            return new ProtodefNamespace { Types = types };
+            var namespaceObj = ParseNamespace(item.Value, sourcePath, $"{path}.{item.Name}");
+            types[item.Name] = namespaceObj;
+            namespaceObj.OnDeserialized();
         }
 
-        throw new JsonException("Invalid namespace format.");
+        return new ProtodefNamespace { Types = types };
+    }
+
+    private static void ParseTypeDictionaryInto(
+        JsonElement element,
+        string? sourcePath,
+        string path,
+        Dictionary<string, ProtodefType> types)
+    {
+        foreach (var type in ParseTypeDictionary(element, sourcePath, path))
+            types[type.Key] = type.Value;
     }
 
     private static Dictionary<string, ProtodefType> ParseTypeDictionary(
         JsonElement element,
-        string? sourcePath)
+        string? sourcePath,
+        string path)
     {
         if (element.ValueKind != JsonValueKind.Object)
             throw new JsonException("A 'types' section must be an object.");
 
         var types = new Dictionary<string, ProtodefType>();
         foreach (var prop in element.EnumerateObject())
-            types[prop.Name] = ProtodefJsonReader.ReadType(prop.Value, sourcePath);
+            types[prop.Name] = ProtodefJsonReader.ReadType(prop.Value, sourcePath, $"{path}.{prop.Name}");
         return types;
     }
 
@@ -284,33 +276,21 @@ public class ProtodefProtocol : ProtodefType
     {
         foreach (var childKv in ns.Types)
         {
-            if (childKv.Value is ProtodefNamespace childNs)
-            {
-                string childFull = string.IsNullOrEmpty(prefix) ? childKv.Key : $"{prefix}.{childKv.Key}";
-                foreach (var sub in EnumerateNamespaces(childFull, childNs))
-                    yield return sub;
-            }
+            if (childKv.Value is not ProtodefNamespace childNs)
+                continue;
+
+            string childFull = string.IsNullOrEmpty(prefix) ? childKv.Key : $"{prefix}.{childKv.Key}";
+            foreach (var sub in EnumerateNamespaces(childFull, childNs))
+                yield return sub;
         }
 
         var concreteTypes = ns.Types
-            .Where(kv => !(kv.Value is ProtodefNamespace))
+            .Where(kv => kv.Value is not null && kv.Value is not ProtodefNamespace)
             .ToDictionary(kv => kv.Key, kv => kv.Value);
 
         if (concreteTypes.Count > 0)
         {
             yield return new FullnameNamespace(prefix, concreteTypes);
         }
-    }
-}
-
-public struct FullnameNamespace
-{
-    public string Fullname { get; }
-    public Dictionary<string, ProtodefType?> Types { get; }
-
-    public FullnameNamespace(string fullName, Dictionary<string, ProtodefType> types)
-    {
-        Fullname = fullName;
-        Types = types;
     }
 }

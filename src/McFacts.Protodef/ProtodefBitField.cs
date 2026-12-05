@@ -4,12 +4,12 @@ namespace Protodef;
 
 public sealed class ProtodefBitField : ProtodefType, IEnumerable<ProtodefBitFieldNode>
 {
-    //public override string TypeName => "Bitfield";
     private readonly List<ProtodefBitFieldNode> nodes = new();
 
     public ProtodefBitField(List<ProtodefBitFieldNode> nodes)
     {
-        this.nodes = nodes;
+        ArgumentNullException.ThrowIfNull(nodes);
+        this.nodes = new List<ProtodefBitFieldNode>(nodes);
     }
 
     private ProtodefBitField(ProtodefBitField other)
@@ -34,6 +34,6 @@ public sealed class ProtodefBitField : ProtodefType, IEnumerable<ProtodefBitFiel
 
     public override object Clone()
     {
-        return new ProtodefBitField(this);
+        return FinishClone(new ProtodefBitField(this), this);
     }
 }

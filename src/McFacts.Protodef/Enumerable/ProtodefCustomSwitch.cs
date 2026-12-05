@@ -1,4 +1,6 @@
-﻿namespace Protodef.Enumerable;
+﻿using System.Diagnostics.CodeAnalysis;
+
+namespace Protodef.Enumerable;
 
 public sealed class ProtodefCustomSwitch : ProtodefSwitch
 {
@@ -8,6 +10,7 @@ public sealed class ProtodefCustomSwitch : ProtodefSwitch
     {
     }
 
+    [SetsRequiredMembers]
     private ProtodefCustomSwitch(ProtodefCustomSwitch other) : base(other)
     {
         Owner = other.Owner;
@@ -15,6 +18,6 @@ public sealed class ProtodefCustomSwitch : ProtodefSwitch
 
     public override object Clone()
     {
-        return new ProtodefCustomSwitch(this);
+        return FinishClone(new ProtodefCustomSwitch(this), this);
     }
 }

@@ -8,11 +8,6 @@ public sealed class ProtodefBuffer : ProtodefType
 
     public bool? Rest { get; set; }
 
-    public override string? GetClrType()
-    {
-        return "byte[]";
-    }
-
     protected override IEnumerable<KeyValuePair<string?, ProtodefType>> ChildrenImpl
     {
         get
@@ -21,17 +16,17 @@ public sealed class ProtodefBuffer : ProtodefType
                 yield return new KeyValuePair<string?, ProtodefType>("countType", CountType);
         }
     }
-    
+
     public override bool TryReplaceChild(string? key, ProtodefType oldChild, ProtodefType newChild)
     {
-        base.TryReplaceChild(key, oldChild, newChild);
-        if (ReferenceEquals(CountType, oldChild) || key == "countType")
-        {
-            CountType = newChild;
-            return true;
-        }
+        ArgumentNullException.ThrowIfNull(newChild);
+        if (!TrySelectChild(key, oldChild, Children, out var matchedKey))
+            return false;
 
-        return false;
+        DetachChild(oldChild);
+        CountType = newChild;
+        AttachChild(newChild, matchedKey);
+        return true;
     }
 
     public override object Clone()
@@ -42,7 +37,7 @@ public sealed class ProtodefBuffer : ProtodefType
             Count = Count,
             Rest = Rest
         };
-        if (owner.CountType is not null) owner.CountType.Parent = owner;
-        return owner;
+
+        return FinishClone(owner, this);
     }
 }

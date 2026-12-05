@@ -9,22 +9,6 @@ using ProtoCore;
 
 namespace McFacts.Protocol.Loading;
 
-public sealed record EntityTypeEntry(
-    int Id,
-    string Name,
-    string? DisplayName,
-    string? Kind,
-    string? Category,
-    double? Width,
-    double? Height);
-
-public sealed record EntityTypesResult(
-    int ProtocolVersion,
-    string[] MinecraftVersions,
-    string Source,
-    int Count,
-    EntityTypeEntry[] Entities);
-
 public static class EntityTypeLoader
 {
     private const string RegistryFile = "entities.json";
@@ -55,9 +39,8 @@ public static class EntityTypeLoader
             .Where(e => string.IsNullOrWhiteSpace(filter) || e.Name.Contains(filter, StringComparison.OrdinalIgnoreCase))
             .ToArray();
 
-        var versions = entry.EntityMinecraftVersions.ToList();
-        versions.Sort(StringComparer.Ordinal);
-        return new EntityTypesResult(protocolVersion, versions.ToArray(), source, matching.Length, matching);
+        var versions = entry.EntityMinecraftVersions.ToArray();
+        return new EntityTypesResult(protocolVersion, versions, source, matching.Length, matching);
     }
 
     private static EntityTypeEntry[] Parse(string json, string source)

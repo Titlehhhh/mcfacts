@@ -1,15 +1,24 @@
+using System;
+using System.Collections.Generic;
 using MinecraftData;
 
 namespace ProtoCore;
 
-/// <summary>
-/// One or more <c>protocol.json</c> files could not be read or parsed. The loader reports every
-/// failed file on stderr itself and then throws this exception to abort the load.
-/// </summary>
 public sealed class ProtocolLoadException : ProtocolDataException
 {
-    public ProtocolLoadException(string message, System.Exception innerException)
+    public ProtocolLoadException(
+        string message,
+        IReadOnlyList<string> details,
+        Exception innerException)
         : base(message, innerException)
     {
+        Details = details;
     }
+
+    public ProtocolLoadException(string message, Exception innerException)
+        : this(message, [innerException.Message], innerException)
+    {
+    }
+
+    public IReadOnlyList<string> Details { get; }
 }

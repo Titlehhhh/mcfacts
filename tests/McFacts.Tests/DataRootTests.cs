@@ -5,13 +5,13 @@ using MinecraftData;
 
 namespace McFacts.Tests;
 
-/// <summary>
-/// <see cref="DataRoot.Resolve"/> is the only place that knows how a checkout is found: the
-/// command-line value beats the environment variable, the path may be relative, and a folder is
-/// only a checkout when it has <c>data/</c>.
-/// </summary>
 public class DataRootTests
 {
+    private const string PcDataPaths = "{\"pc\":{\"1.16.2\":{\"protocol\":\"pc/1.16.2\",\"version\":\"pc/1.16.2\"}}}";
+
+    private static string NewTempRoot() =>
+        Path.Combine(Path.GetTempPath(), "mcfacts-tests", Guid.NewGuid().ToString("N"));
+
     [Fact]
     public void CliValueWinsOverEnvironment()
     {
@@ -35,25 +35,27 @@ public class DataRootTests
     }
 
     [Fact]
-    public void RelativePathIsMadeAbsolute()
+    public void RelativePathResolvesAgainstTheGivenBaseDirectory()
     {
         using var checkout = new CheckoutFixture();
         var parent = Path.GetDirectoryName(checkout.Root)!;
         var name = Path.GetFileName(checkout.Root);
-        var previous = Environment.CurrentDirectory;
 
-        try
-        {
-            Environment.CurrentDirectory = parent;
-            var root = DataRoot.Resolve(name, null);
+        Assert.NotEqual(parent, Environment.CurrentDirectory);
 
-            Assert.Equal(Path.GetFullPath(checkout.Root), root.CheckoutRoot.Value);
-            Assert.True(Path.IsPathFullyQualified(root.DataPath.Value));
-        }
-        finally
-        {
-            Environment.CurrentDirectory = previous;
-        }
+        var root = DataRoot.Resolve(name, null, parent);
+
+        Assert.Equal(Path.GetFullPath(checkout.Root), root.CheckoutRoot.Value);
+        Assert.True(Path.IsPathFullyQualified(root.DataPath.Value));
+    }
+
+    [Fact]
+    public void RelativePathWithoutABaseDirectoryIsADataError()
+    {
+        var exception = Assert.Throws<ProtocolDataException>(
+            () => DataRoot.Resolve("some-relative-checkout", null));
+
+        Assert.Contains("is a relative path", exception.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -87,6 +89,67 @@ public class DataRootTests
     }
 
     [Fact]
+    public void DataFolderWithDifferentCasingIsRecognised()
+    {
+        var root = NewTempRoot();
+        var dataPath = Path.Combine(root, "Data");
+        Directory.CreateDirectory(dataPath);
+        File.WriteAllText(Path.Combine(dataPath, "dataPaths.json"), PcDataPaths);
+
+        try
+        {
+            var resolved = DataRoot.Resolve(root, null);
+
+            Assert.Equal(dataPath, resolved.DataPath.Value);
+            Assert.Single(resolved.DataPaths.ReadDataPaths());
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void DataPathsFileWithDifferentCasingIsRead()
+    {
+        using var checkout = new CheckoutFixture();
+        var dataPath = checkout.DataPath;
+        File.WriteAllText(Path.Combine(dataPath, "DataPaths.Json"), PcDataPaths);
+
+        try
+        {
+            var resolved = DataRoot.Resolve(checkout.Root, null);
+
+            Assert.Single(resolved.DataPaths.ReadDataPaths());
+        }
+        finally
+        {
+            File.Delete(Path.Combine(dataPath, "DataPaths.Json"));
+        }
+    }
+
+    [Fact]
+    public void DataFolderThatIsAFileIsADataErrorNotAMissingFolder()
+    {
+        var root = NewTempRoot();
+        Directory.CreateDirectory(root);
+        File.WriteAllText(Path.Combine(root, "data"), "not a folder");
+
+        try
+        {
+            var exception = Assert.Throws<ProtocolDataException>(
+                () => DataRoot.Resolve(root, null));
+
+            Assert.Contains("failed to list the data folder", exception.Message, StringComparison.Ordinal);
+            Assert.NotNull(exception.InnerException);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
     public void NothingConfiguredIsADataError()
     {
         var exception = Assert.Throws<ProtocolDataException>(
@@ -106,11 +169,49 @@ public class DataRootTests
 
         Assert.NotEqual(firstRoot.DataPath.Value, secondRoot.DataPath.Value);
 
-        // Each root reads its own dataPaths.json: 700 versus 701.
         var firstCatalog = ProtoCore.ProtocolLoader.LoadCatalog(firstRoot, 0, int.MaxValue);
         var secondCatalog = ProtoCore.ProtocolLoader.LoadCatalog(secondRoot, 0, int.MaxValue);
 
         Assert.Equal([700], firstCatalog.Protocols.Keys.ToArray());
         Assert.Equal([701], secondCatalog.Protocols.Keys.ToArray());
+    }
+
+    [Fact]
+    public void EditedDataPathsIsVisibleToTheSameRoot()
+    {
+        using var checkout = new CheckoutFixture().WithPcVersions(700, "1.16.2");
+        var root = DataRoot.Resolve(checkout.Root, null);
+
+        var before = ProtoCore.ProtocolLoader.LoadCatalog(root, 0, int.MaxValue);
+        Assert.Equal([700], before.Protocols.Keys.ToArray());
+
+        checkout.WithPcVersions(701, "1.16.3");
+        File.SetLastWriteTimeUtc(
+            Path.Combine(checkout.DataPath, "dataPaths.json"),
+            DateTime.UtcNow.AddMinutes(1));
+
+        var after = ProtoCore.ProtocolLoader.LoadCatalog(root, 0, int.MaxValue);
+
+        Assert.Equal([701], after.Protocols.Keys.ToArray());
+    }
+
+    [Fact]
+    public void EditingOneRootDoesNotAffectAnotherRoot()
+    {
+        using var first = new CheckoutFixture().WithPcVersions(700, "1.16.2");
+        using var second = new CheckoutFixture().WithPcVersions(701, "1.16.2");
+        var firstRoot = DataRoot.Resolve(first.Root, null);
+        var secondRoot = DataRoot.Resolve(second.Root, null);
+
+        Assert.Equal([700], ProtoCore.ProtocolLoader.LoadCatalog(firstRoot, 0, int.MaxValue).Protocols.Keys.ToArray());
+        Assert.Equal([701], ProtoCore.ProtocolLoader.LoadCatalog(secondRoot, 0, int.MaxValue).Protocols.Keys.ToArray());
+
+        first.WithPcVersions(702, "1.16.4");
+        File.SetLastWriteTimeUtc(
+            Path.Combine(first.DataPath, "dataPaths.json"),
+            DateTime.UtcNow.AddMinutes(1));
+
+        Assert.Equal([702], ProtoCore.ProtocolLoader.LoadCatalog(firstRoot, 0, int.MaxValue).Protocols.Keys.ToArray());
+        Assert.Equal([701], ProtoCore.ProtocolLoader.LoadCatalog(secondRoot, 0, int.MaxValue).Protocols.Keys.ToArray());
     }
 }

@@ -13,15 +13,11 @@ using ProtoCore;
 
 namespace McFacts.Cli;
 
-/// <summary>
-/// Everything one invocation needs: the output format, the data checkout, and the protocol
-/// services. Created once per run from the parsed command line; every heavy object is built on
-/// first use, so <c>versions</c> and <c>validate</c> never pay for the protocol model.
-/// </summary>
 internal sealed class CommandContext
 {
     private readonly ParseResult _parseResult;
     private readonly DataRootResolver _dataRoots;
+    private readonly TextWriter _output;
 
     private DataRoot? _dataRoot;
     private IProtocolRepository? _repository;
@@ -34,18 +30,18 @@ internal sealed class CommandContext
         ParseResult parseResult,
         DataRootResolver dataRoots,
         OutputFormat format,
-        bool formatSpecified)
+        bool formatSpecified,
+        TextWriter output,
+        TextWriter error)
     {
         _parseResult = parseResult;
         _dataRoots = dataRoots;
         Format = format;
         FormatSpecified = formatSpecified;
+        _output = output;
+        Error = error;
     }
 
-    /// <summary>
-    /// Validates <c>--format</c> once, at the start of the run, and returns the context every
-    /// handler receives. An invalid value is a request error (exit 2), not a data error.
-    /// </summary>
     internal static CommandContext Create(
         ParseResult parseResult,
         DataRootResolver dataRoots,
@@ -57,16 +53,23 @@ internal sealed class CommandContext
                 $"Invalid --format value '{raw}'. Valid values: json, toon.");
 
         var specified = parseResult.GetResult(formatOption) is { Implicit: false };
+        var invocation = parseResult.InvocationConfiguration;
+        var output = invocation.Output ?? Console.Out;
+        var error = invocation.Error ?? Console.Error;
 
-        return new CommandContext(parseResult, dataRoots, format, specified);
+        return new CommandContext(parseResult, dataRoots, format, specified, output, error);
     }
 
     internal OutputFormat Format { get; }
 
-    /// <summary>Whether the user passed <c>--format</c>, as opposed to receiving the default.</summary>
     internal bool FormatSpecified { get; }
 
-    internal ProtocolDataOptions Options { get; } = new();
+    internal TextWriter Output => _output;
+
+    internal TextWriter Error { get; }
+
+    internal ProtocolDataOptions Options { get; } =
+        new(MaxDegreeOfParallelism: Environment.ProcessorCount);
 
     internal DataRoot DataRoot => _dataRoot ??= _dataRoots.Get(_parseResult);
 
@@ -74,7 +77,8 @@ internal sealed class CommandContext
         _repository ??= ProtocolDataLoader.LoadRepository(Options, DataRoot);
 
     internal ProtocolCatalog Catalog =>
-        _catalog ??= ProtocolDataLoader.LoadCatalog(Options, DataRoot);
+        _catalog ??= ProtocolLoader.LoadCatalog(
+            DataRoot, Options.FromProtocol, Options.ToProtocol);
 
     internal ProtocolQueryService Queries => _queries ??= new ProtocolQueryService(Repository);
 
@@ -90,34 +94,5 @@ internal sealed class CommandContext
 
     internal void Write(JsonNode json) => WriteText(ProtocolSchemaSerializer.Serialize(json, Format));
 
-    internal void WriteText(string text) => Console.Out.WriteLine(text);
-}
-
-/// <summary>
-/// The single rule for enumerated option values: a value outside the allowed set is an invalid
-/// argument (exit 2), matched case-insensitively and returned in its canonical spelling.
-/// </summary>
-internal static class OptionValues
-{
-    private static readonly string[] UsageKinds = ["packet", "type", "shape", "native"];
-    private static readonly string[] ChunkKinds = ["all", "packet", "type"];
-
-    internal static string? UsageKind(string? raw) => Kind(raw, UsageKinds);
-
-    internal static string? ChunkKind(string? raw) => Kind(raw, ChunkKinds);
-
-    private static string? Kind(string? raw, IReadOnlyList<string> allowed)
-    {
-        if (string.IsNullOrWhiteSpace(raw))
-            return null;
-
-        foreach (var candidate in allowed)
-        {
-            if (string.Equals(candidate, raw.Trim(), StringComparison.OrdinalIgnoreCase))
-                return candidate;
-        }
-
-        throw new InvalidOptionValueException(
-            $"Invalid --kind value '{raw}'. Valid values: {string.Join(", ", allowed)}.");
-    }
+    internal void WriteText(string text) => _output.WriteLine(text);
 }

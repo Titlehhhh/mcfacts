@@ -4,30 +4,38 @@ using MinecraftData;
 
 namespace McFacts.Cli;
 
-/// <summary>
-/// Resolves the data checkout once per process from the global <c>--data</c> option and
-/// <see cref="DataRoot.RootEnvironmentVariable"/>, then hands the same value to every handler.
-/// </summary>
-internal sealed class DataRootResolver(Option<string?> dataOption)
+internal sealed class DataRootResolver(
+    Option<string?> dataOption,
+    Func<string?>? environment = null,
+    Func<string>? currentDirectory = null)
 {
-    private DataRoot? _resolved;
+    private string? FromEnvironment() =>
+        environment is null
+            ? Environment.GetEnvironmentVariable(DataRoot.RootEnvironmentVariable)
+            : environment();
+
+    private string BaseDirectory() =>
+        currentDirectory is null ? Environment.CurrentDirectory : currentDirectory();
+
+    internal DataRoot? TryGet(ParseResult parseResult)
+    {
+        var fromCli = parseResult.GetValue(dataOption);
+        var fromEnvironment = FromEnvironment();
+
+        if (string.IsNullOrWhiteSpace(fromCli) && string.IsNullOrWhiteSpace(fromEnvironment))
+            return null;
+
+        return DataRoot.Resolve(fromCli, fromEnvironment, BaseDirectory());
+    }
 
     internal DataRoot Get(ParseResult parseResult)
     {
-        if (_resolved is not null)
-            return _resolved;
+        var resolved = TryGet(parseResult);
+        if (resolved is not null)
+            return resolved;
 
-        var fromCli = parseResult.GetValue(dataOption);
-        var fromEnvironment = Environment.GetEnvironmentVariable(DataRoot.RootEnvironmentVariable);
-
-        // The library reports the bare fact; naming the CLI's own options is the CLI's job.
-        if (string.IsNullOrWhiteSpace(fromCli) && string.IsNullOrWhiteSpace(fromEnvironment))
-        {
-            throw new ProtocolDataException(
-                "No minecraft-data checkout is configured. Pass --data <path to the checkout root " +
-                $"(the folder containing data/)> or set {DataRoot.RootEnvironmentVariable}.");
-        }
-
-        return _resolved = DataRoot.Resolve(fromCli, fromEnvironment);
+        throw new InvalidOptionValueException(
+            "No minecraft-data checkout is configured. Pass --data <path to the checkout root " +
+            $"(the folder containing data/)> or set {DataRoot.RootEnvironmentVariable}.");
     }
 }

@@ -8,11 +8,6 @@ using TruePath;
 
 namespace McFacts.Tests;
 
-/// <summary>
-/// The repository has one packet-definition cache. <see cref="ProtocolRepository.GetPacket(string,string)"/>
-/// and <see cref="ProtocolRepository.GetPackets"/> must hand out the same instances, and the
-/// grouped output must follow explicit ordinal order rather than dictionary bucket order.
-/// </summary>
 public class ProtocolRepositoryTests
 {
     private const string ProtocolJson = """

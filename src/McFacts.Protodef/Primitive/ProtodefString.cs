@@ -7,13 +7,8 @@ public sealed class ProtodefString : ProtodefType
         return "string";
     }
 
-    public override string? GetClrType()
-    {
-        return "string";
-    }
-
     public override object Clone()
     {
-        return new ProtodefString();
+        return FinishClone(new ProtodefString(), this);
     }
 }

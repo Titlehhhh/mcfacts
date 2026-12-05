@@ -5,11 +5,6 @@ using MinecraftData;
 
 namespace McFacts.Tests;
 
-/// <summary>
-/// The loaders are synchronous, so the only honest cancellation is the one checked before the
-/// expensive work starts. A token that is already cancelled must stop the load immediately, not
-/// after every <c>protocol.json</c> has been parsed.
-/// </summary>
 public class CancellationTests
 {
     [Fact]
@@ -23,10 +18,7 @@ public class CancellationTests
             () => ProtocolDataLoader.LoadRepository(new ProtocolDataOptions(), dataRoot, cancelled));
 
         Assert.Throws<OperationCanceledException>(
-            () => ProtocolDataLoader.LoadCatalog(new ProtocolDataOptions(), dataRoot, cancelled));
-
-        Assert.Throws<OperationCanceledException>(
-            () => ProtocolDataLoader.BuildModelCache(new ProtocolDataOptions(), dataRoot, cancelled));
+            () => ProtoCore.ProtocolLoader.LoadCatalog(dataRoot, 0, int.MaxValue, cancelled));
 
         Assert.Throws<OperationCanceledException>(
             () => ProtocolDataLoader.Validate(new ProtocolDataOptions(), dataRoot, cancelled));

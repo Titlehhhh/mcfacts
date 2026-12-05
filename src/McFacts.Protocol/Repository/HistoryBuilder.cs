@@ -3,7 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
-using Humanizer;
+using MinecraftData;
 using ProtoCore;
 using Protodef;
 using Protodef.Comparers;
@@ -12,46 +12,32 @@ namespace McFacts.Protocol.Repository;
 
 public static class HistoryBuilder
 {
-    /// <summary>
-    /// Returns a lazily populated view over the type histories. No history is built here;
-    /// each type is resolved (and cached for the process lifetime) on its first access.
-    /// The key is the type path, or the merged path when several paths differ only by case
-    /// (mirrors the previous eager deduplication).
-    /// </summary>
     public static IReadOnlyDictionary<string, TypeHistory> Build(ProtocolCatalog map)
     {
         return new LazyTypeHistories(map);
     }
 
-    /// <summary>
-    /// <see cref="IReadOnlyDictionary{TKey,TValue}"/> that builds one <see cref="TypeHistory"/>
-    /// per entry on first access and memoises it. Enumerating keys/values builds every entry
-    /// (callers such as <c>types</c>, <c>stats</c> and <c>graph</c> need the whole set), while
-    /// the indexer and <see cref="TryGetValue"/> touch a single group.
-    /// </summary>
     private sealed class LazyTypeHistories : IReadOnlyDictionary<string, TypeHistory>
     {
         private readonly ProtocolCatalog _map;
-        private readonly Lazy<Dictionary<string, string[]>> _groups;
+        private readonly Lazy<TypeIndex> _index;
         private readonly ConcurrentDictionary<string, Lazy<TypeHistory>> _cache =
             new(StringComparer.Ordinal);
 
         public LazyTypeHistories(ProtocolCatalog map)
         {
             _map = map;
-            _groups = new Lazy<Dictionary<string, string[]>>(
-                () => BuildGroups(map),
+            _index = new Lazy<TypeIndex>(
+                () => BuildIndex(map),
                 LazyThreadSafetyMode.ExecutionAndPublication);
         }
 
-        private static Dictionary<string, string[]> BuildGroups(ProtocolCatalog map)
+        private static TypeIndex BuildIndex(ProtocolCatalog map)
         {
-            // Same collection and order the eager Build used (GetAllTypes returns a
-            // case-sensitive HashSet snapshot), grouped case-insensitively.
             var grouped = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
             var order = new List<string>();
 
-            foreach (var path in GetAllTypes(map))
+            foreach (var path in GetAllTypes(map).Order(StringComparer.Ordinal))
             {
                 if (!grouped.TryGetValue(path, out var paths))
                 {
@@ -63,21 +49,27 @@ public static class HistoryBuilder
             }
 
             var groups = new Dictionary<string, string[]>(StringComparer.Ordinal);
+            var aliases = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
             foreach (var first in order)
             {
                 var paths = grouped[first];
-                // MergeTypeHistories leaves a single history untouched and otherwise replaces
-                // the id with a canonical copy of the first path.
+                paths.Sort(StringComparer.Ordinal);
                 var key = TypeKey.GroupKey(paths[0], paths.Count);
                 groups.Add(key, paths.ToArray());
+
+                foreach (var path in paths)
+                    aliases[path] = key;
+
+                aliases[key] = key;
             }
 
-            return groups;
+            return new TypeIndex(groups, aliases);
         }
 
         private TypeHistory BuildGroup(string key)
         {
-            var paths = _groups.Value[key];
+            var paths = _index.Value.Groups[key];
 
             if (paths.Length == 1)
                 return BuildHistory(_map, paths[0]);
@@ -93,21 +85,29 @@ public static class HistoryBuilder
                     LazyThreadSafetyMode.ExecutionAndPublication),
                 this).Value;
 
-        public TypeHistory this[string key] => Get(key);
+        private string Resolve(string key)
+        {
+            if (_index.Value.Aliases.TryGetValue(key, out var canonical))
+                return canonical;
 
-        public IEnumerable<string> Keys => _groups.Value.Keys;
+            throw new KeyNotFoundException(key);
+        }
 
-        public IEnumerable<TypeHistory> Values => _groups.Value.Keys.Select(Get);
+        public TypeHistory this[string key] => Get(Resolve(key));
 
-        public int Count => _groups.Value.Count;
+        public IEnumerable<string> Keys => _index.Value.Groups.Keys;
 
-        public bool ContainsKey(string key) => _groups.Value.ContainsKey(key);
+        public IEnumerable<TypeHistory> Values => _index.Value.Groups.Keys.Select(Get);
+
+        public int Count => _index.Value.Groups.Count;
+
+        public bool ContainsKey(string key) => _index.Value.Aliases.ContainsKey(key);
 
         public bool TryGetValue(string key, out TypeHistory value)
         {
-            if (_groups.Value.ContainsKey(key))
+            if (_index.Value.Aliases.TryGetValue(key, out var canonical))
             {
-                value = Get(key);
+                value = Get(canonical);
                 return true;
             }
 
@@ -117,9 +117,13 @@ public static class HistoryBuilder
 
         public IEnumerator<KeyValuePair<string, TypeHistory>> GetEnumerator()
         {
-            foreach (var key in _groups.Value.Keys)
+            foreach (var key in _index.Value.Groups.Keys)
                 yield return new KeyValuePair<string, TypeHistory>(key, Get(key));
         }
+
+        private sealed record TypeIndex(
+            Dictionary<string, string[]> Groups,
+            Dictionary<string, string> Aliases);
 
         System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
     }
@@ -138,14 +142,24 @@ public static class HistoryBuilder
         };
     }
 
+    private const int MaxVersionSpan = 20_000;
+
     private static Dictionary<int, ProtodefType?> ExpandHistory(
-        Dictionary<ProtocolRange, ProtodefType?> history)
+        IReadOnlyDictionary<ProtocolRange, ProtodefType?> history)
     {
         var result = new Dictionary<int, ProtodefType?>();
 
         foreach (var (range, type) in history)
+        {
+            var width = (long)range.To - range.From + 1;
+
+            if (width > MaxVersionSpan)
+                throw new ProtocolDataException(
+                    $"Protocol range {range} spans {width} versions, exceeding the supported maximum of {MaxVersionSpan}");
+
             for (var v = range.From; v <= range.To; v++)
                 result[v] = type;
+        }
 
         return result;
     }
@@ -267,7 +281,7 @@ public static class HistoryBuilder
                     .Where(kv => kv.Value.IsCustom("native"))
                     .Select(kv => kv.Value.Path))
             .ToHashSet()
-            .Order()
+            .Order(StringComparer.Ordinal)
             .ToArray();
     }
 

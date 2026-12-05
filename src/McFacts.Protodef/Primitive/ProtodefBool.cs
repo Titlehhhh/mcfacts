@@ -7,13 +7,8 @@ public sealed class ProtodefBool : ProtodefType
         return "bool";
     }
 
-    public override string? GetClrType()
-    {
-        return "bool";
-    }
-
     public override object Clone()
     {
-        return new ProtodefBool();
+        return FinishClone(new ProtodefBool(), this);
     }
 }

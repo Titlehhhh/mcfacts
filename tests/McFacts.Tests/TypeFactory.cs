@@ -3,10 +3,6 @@ using Protodef.Enumerable;
 
 namespace McFacts.Tests;
 
-/// <summary>
-/// Builds small <see cref="ProtodefType"/> trees without touching a minecraft-data checkout:
-/// either by hand (containers) or through the real JSON reader from a string constant.
-/// </summary>
 internal static class TypeFactory
 {
     public static ProtodefType Parse(string typeJson, string name = "T")

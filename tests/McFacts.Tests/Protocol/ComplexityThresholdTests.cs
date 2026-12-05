@@ -2,10 +2,6 @@ using McFacts.Protocol.Complexity;
 
 namespace McFacts.Tests;
 
-/// <summary>
-/// The complexity bands have to be ordered: a tier that no score can ever reach is a lie in the
-/// stats output and in every tier label the graph and packet commands print.
-/// </summary>
 public class ComplexityThresholdTests
 {
     [Fact]
@@ -32,6 +28,12 @@ public class ComplexityThresholdTests
         Assert.Equal(
             new[] { ComplexityTier.Tiny, ComplexityTier.Easy, ComplexityTier.Medium, ComplexityTier.Heavy },
             tiers);
+    }
+
+    [Fact]
+    public void OutOfOrderThresholdsThrow()
+    {
+        Assert.Throws<ArgumentException>(() => new ComplexityThresholds(40, 30, 50));
     }
 
     [Theory]

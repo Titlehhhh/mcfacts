@@ -9,15 +9,21 @@ namespace McFacts.Protocol.Queries;
 
 public sealed class ProtocolUsageQueries
 {
+    private const int UnknownKindOrder = 9;
+
     private readonly IProtocolRepository _repository;
     private readonly HashSet<string> _nativeTypes;
     private readonly KnownTypeResolver _knownTypes;
+    private readonly TypeLookup _typeLookup;
+    private readonly Lazy<UsageOwner[]> _owners;
 
     public ProtocolUsageQueries(IProtocolRepository repository)
     {
         _repository = repository;
         _nativeTypes = repository.GetNativeTypes().ToHashSet(StringComparer.Ordinal);
         _knownTypes = new KnownTypeResolver(repository.GetTypes());
+        _typeLookup = new TypeLookup(repository.GetTypes());
+        _owners = new Lazy<UsageOwner[]>(BuildOwners, LazyThreadSafetyMode.ExecutionAndPublication);
     }
 
     public UsageSummary[] GetUsage(int? top = null, string? targetKind = null)
@@ -25,18 +31,7 @@ public sealed class ProtocolUsageQueries
         IEnumerable<UsageSummary> summaries = GetUsageRecords()
             .Where(record => MatchesKind(record.TargetKind, targetKind))
             .GroupBy(record => record.TargetId, StringComparer.Ordinal)
-            .Select(group =>
-            {
-                var first = group.First();
-                return new UsageSummary(
-                    TargetId: first.TargetId,
-                    TargetKind: first.TargetKind,
-                    Label: first.TargetLabel,
-                    Path: first.TargetPath,
-                    UsageCount: group.Count(),
-                    OwnerCount: group.Select(record => record.OwnerId).Distinct(StringComparer.Ordinal).Count(),
-                    VersionRanges: group.Select(record => record.VersionRange).Distinct(StringComparer.Ordinal).OrderBy(value => value, StringComparer.Ordinal).ToArray());
-            })
+            .Select(SummarizeUsage)
             .OrderByDescending(summary => summary.UsageCount)
             .ThenBy(summary => summary.TargetKind, StringComparer.Ordinal)
             .ThenBy(summary => summary.TargetId, StringComparer.Ordinal);
@@ -47,9 +42,26 @@ public sealed class ProtocolUsageQueries
         return summaries.ToArray();
     }
 
+    private static UsageSummary SummarizeUsage(IGrouping<string, UsageRecord> group)
+    {
+        var first = group.First();
+        return new UsageSummary(
+            TargetId: first.TargetId,
+            TargetKind: first.TargetKind,
+            Label: first.TargetLabel,
+            Path: first.TargetPath,
+            UsageCount: group.Count(),
+            OwnerCount: group.Select(record => record.OwnerId).Distinct(StringComparer.Ordinal).Count(),
+            VersionRanges: group.Select(record => record.VersionRange).Distinct(StringComparer.Ordinal).OrderBy(value => value, StringComparer.Ordinal).ToArray());
+    }
+
     public UsageRecord[] GetUsers(string id)
     {
         var normalized = NormalizeLookupId(id);
+        if (!IsKnownTarget(normalized))
+            throw new ProtocolNotFoundException(
+                $"No packet, type, shape or native value found with id {id}");
+
         return GetUsageRecords()
             .Where(record => string.Equals(record.TargetId, normalized, StringComparison.Ordinal))
             .OrderBy(record => record.OwnerKind, StringComparer.Ordinal)
@@ -69,32 +81,27 @@ public sealed class ProtocolUsageQueries
         var dependencies = GetUsageRecords()
             .Where(record => string.Equals(record.OwnerId, owner.Id, StringComparison.Ordinal))
             .GroupBy(record => record.TargetId, StringComparer.Ordinal)
-            .Select(group =>
-            {
-                var first = group.First();
-                return new DependencySummary(
-                    TargetId: first.TargetId,
-                    TargetKind: first.TargetKind,
-                    Label: first.TargetLabel,
-                    Path: first.TargetPath,
-                    UsageCount: group.Count(),
-                    VersionRanges: group.Select(record => record.VersionRange).Distinct(StringComparer.Ordinal).OrderBy(value => value, StringComparer.Ordinal).ToArray(),
-                    FieldPaths: group.Select(record => record.FieldPath).Where(path => path is not null).Distinct(StringComparer.Ordinal).OrderBy(path => path, StringComparer.Ordinal).ToArray()!);
-            })
+            .Select(SummarizeDependency)
             .OrderBy(summary => KindOrder(summary.TargetKind))
             .ThenBy(summary => summary.TargetId, StringComparer.Ordinal)
             .ToArray();
 
-        return new DependencyResult(owner.Id, owner.Kind, owner.Path, dependencies);
+        return new DependencyResult(owner.Id, owner.Kind.UsageKind(), owner.Path, dependencies);
     }
 
-    /// <summary>
-    /// Directed type-to-type dependency edges (named types only; natives and shapes are
-    /// ignored). This is the raw adjacency a build-order / topological layering consumes.
-    /// Names are bare (no <c>type:</c> prefix), matching <see cref="GetTypes"/> output.
-    /// A type that references itself is reported via <see cref="TypeDependency.SelfRecursive"/>
-    /// rather than as a self-edge in <see cref="TypeDependency.Deps"/>.
-    /// </summary>
+    private static DependencySummary SummarizeDependency(IGrouping<string, UsageRecord> group)
+    {
+        var first = group.First();
+        return new DependencySummary(
+            TargetId: first.TargetId,
+            TargetKind: first.TargetKind,
+            Label: first.TargetLabel,
+            Path: first.TargetPath,
+            UsageCount: group.Count(),
+            VersionRanges: group.Select(record => record.VersionRange).Distinct(StringComparer.Ordinal).OrderBy(value => value, StringComparer.Ordinal).ToArray(),
+            FieldPaths: group.Select(record => record.FieldPath).Where(path => path is not null).Distinct(StringComparer.Ordinal).OrderBy(path => path, StringComparer.Ordinal).ToArray()!);
+    }
+
     public IReadOnlyList<TypeDependency> GetTypeDependencies()
     {
         var typeIds = _repository.GetTypes().Select(TypeId).ToHashSet(StringComparer.Ordinal);
@@ -106,10 +113,11 @@ public sealed class ProtocolUsageQueries
             selfRecursive[id] = false;
         }
 
+        var typeKind = ProtocolNodeKind.NamedType.UsageKind();
         foreach (var record in GetUsageRecords())
         {
-            if (!string.Equals(record.OwnerKind, "type", StringComparison.Ordinal)) continue;
-            if (!string.Equals(record.TargetKind, "type", StringComparison.Ordinal)) continue;
+            if (!string.Equals(record.OwnerKind, typeKind, StringComparison.Ordinal)) continue;
+            if (!string.Equals(record.TargetKind, typeKind, StringComparison.Ordinal)) continue;
             if (!typeIds.Contains(record.OwnerId) || !typeIds.Contains(record.TargetId)) continue;
 
             if (string.Equals(record.OwnerId, record.TargetId, StringComparison.Ordinal))
@@ -128,41 +136,18 @@ public sealed class ProtocolUsageQueries
     }
 
     private static string StripTypePrefix(string id) =>
-        id.StartsWith("type:", StringComparison.Ordinal) ? id["type:".Length..] : id;
+        id.StartsWith(ProtocolIdPrefixes.Type, StringComparison.Ordinal) ? id[ProtocolIdPrefixes.Type.Length..] : id;
 
     private UsageRecord[] GetUsageRecords()
     {
         var records = new List<UsageRecord>();
 
         foreach (var owner in GetOwners())
-        {
             foreach (var (range, type) in owner.History)
             {
                 if (type is null) continue;
-
-                var sourcePath = string.IsNullOrWhiteSpace(type.Path) ? owner.Path : type.Path;
-
-                if (owner.Kind == "packet")
-                {
-                    var packetNamespace = PacketNamespaceFromId(owner.Id);
-                    var packetName = PacketNameFromId(owner.Id);
-                    records.Add(new UsageRecord(
-                        OwnerId: RegistryId(packetNamespace),
-                        OwnerKind: "registry",
-                        OwnerPath: packetNamespace,
-                        SourcePath: packetNamespace,
-                        TargetId: owner.Id,
-                        TargetKind: "packet",
-                        TargetPath: sourcePath,
-                        TargetLabel: packetName,
-                        VersionRange: ProtodefTypeFacts.RangeLabel(range),
-                        FieldPath: packetName,
-                        Case: null));
-                }
-
-                Scan(owner, type.CreatePrimitiveResolvedCopy(), ProtodefTypeFacts.RangeLabel(range), sourcePath, "", records);
+                AddOwnerRangeRecords(records, owner, range, type);
             }
-        }
 
         return records
             .OrderBy(record => record.OwnerId, StringComparer.Ordinal)
@@ -172,15 +157,49 @@ public sealed class ProtocolUsageQueries
             .ToArray();
     }
 
-    private IEnumerable<UsageOwner> GetOwners()
+    private void AddOwnerRangeRecords(
+        List<UsageRecord> records,
+        UsageOwner owner,
+        ProtocolRange range,
+        ProtodefType type)
     {
+        var rangeLabel = ProtodefTypeFacts.RangeLabel(range);
+        var sourcePath = string.IsNullOrWhiteSpace(type.Path) ? owner.Path : type.Path;
+
+        if (owner.Kind == ProtocolNodeKind.Packet)
+        {
+            var packetNamespace = PacketNamespaceFromId(owner.Id);
+            var packetName = PacketNameFromId(owner.Id);
+            records.Add(new UsageRecord(
+                OwnerId: RegistryId(packetNamespace),
+                OwnerKind: ProtocolNodeKind.Registry.UsageKind(),
+                OwnerPath: packetNamespace,
+                SourcePath: packetNamespace,
+                TargetId: owner.Id,
+                TargetKind: ProtocolNodeKind.Packet.UsageKind(),
+                TargetPath: sourcePath,
+                TargetLabel: packetName,
+                VersionRange: rangeLabel,
+                FieldPath: packetName,
+                Case: null));
+        }
+
+        Scan(owner, type.CreatePrimitiveResolvedCopy(), rangeLabel, sourcePath, "", records);
+    }
+
+    private UsageOwner[] GetOwners() => _owners.Value;
+
+    private UsageOwner[] BuildOwners()
+    {
+        var owners = new List<UsageOwner>();
+
         foreach (var (packetNamespace, packets) in _repository.GetPackets().OrderBy(item => item.Key, StringComparer.Ordinal))
         {
             foreach (var (packetName, packet) in packets.OrderBy(item => item.Key, StringComparer.Ordinal))
             {
                 var id = PacketId(packetNamespace, packetName);
                 var path = FirstPath(packet.History) ?? id;
-                yield return new UsageOwner(id, "packet", path, packet.History);
+                owners.Add(new UsageOwner(id, ProtocolNodeKind.Packet, path, packet.History));
             }
         }
 
@@ -188,8 +207,10 @@ public sealed class ProtocolUsageQueries
         {
             var type = _repository.GetTypeHistory(typeId);
             var path = FirstPath(type.History) ?? type.Id;
-            yield return new UsageOwner(TypeId(typeId), "type", path, type.History);
+            owners.Add(new UsageOwner(TypeId(typeId), ProtocolNodeKind.NamedType, path, type.History));
         }
+
+        return owners.ToArray();
     }
 
     private void Scan(
@@ -200,69 +221,94 @@ public sealed class ProtocolUsageQueries
         string fieldPath,
         List<UsageRecord> records)
     {
-        ProtodefTypeFacts.VisitAll(type, fieldPath, ProtodefTypeFacts.DottedChildPath, (node, path, _) =>
+        ProtodefTypeFacts.VisitAll(type, fieldPath, ProtodefTypeFacts.DottedChildPath, (node, path, _, switchCase) =>
         {
             var target = ClassifyTarget(ProtodefTypeFacts.KindName(node));
 
             records.Add(new UsageRecord(
                 OwnerId: owner.Id,
-                OwnerKind: owner.Kind,
+                OwnerKind: owner.Kind.UsageKind(),
                 OwnerPath: owner.Path,
                 SourcePath: sourcePath,
                 TargetId: target.Id,
-                TargetKind: target.Kind,
+                TargetKind: target.Kind.UsageKind(),
                 TargetPath: target.Path,
                 TargetLabel: target.Label,
                 VersionRange: range,
                 FieldPath: ProtodefTypeFacts.EmptyToNull(path),
-                Case: ProtodefTypeFacts.TryGetSwitchCase(path)));
+                Case: switchCase));
         });
     }
 
     private UsageTarget ClassifyTarget(string kindName)
     {
         if (ProtodefTypeFacts.IsShape(kindName))
-            return new UsageTarget(ShapeId(kindName), "shape", kindName, kindName);
+            return new UsageTarget(ShapeId(kindName), ProtocolNodeKind.Shape, kindName, kindName);
 
         if (ProtodefTypeFacts.IsPrimitive(kindName) || _nativeTypes.Contains(kindName))
-            return new UsageTarget(NativeId(kindName), "native", kindName, kindName);
+            return new UsageTarget(NativeId(kindName), ProtocolNodeKind.NativeType, kindName, kindName);
 
         var resolvedName = _knownTypes.Resolve(kindName);
-        return new UsageTarget(TypeId(resolvedName), "type", resolvedName, ProtodefTypeFacts.ShortTypeName(resolvedName));
+        return new UsageTarget(TypeId(resolvedName), ProtocolNodeKind.NamedType, resolvedName, ProtodefTypeFacts.ShortTypeName(resolvedName));
     }
 
     private string NormalizeLookupId(string id)
     {
-        if (id.StartsWith("packet:", StringComparison.Ordinal) ||
-            id.StartsWith("type:", StringComparison.Ordinal) ||
-            id.StartsWith("native:", StringComparison.Ordinal) ||
-            id.StartsWith("shape:", StringComparison.Ordinal))
+        if (id.StartsWith(ProtocolIdPrefixes.Packet, StringComparison.Ordinal) ||
+            id.StartsWith(ProtocolIdPrefixes.Native, StringComparison.Ordinal) ||
+            id.StartsWith(ProtocolIdPrefixes.Shape, StringComparison.Ordinal))
             return id;
 
-        if (ProtodefTypeFacts.IsShape(id))
-            return ShapeId(id);
+        var name = TypeLookup.StripPrefix(id);
 
-        if (ProtodefTypeFacts.IsPrimitive(id) || _nativeTypes.Contains(id))
-            return NativeId(id);
+        if (ProtodefTypeFacts.IsShape(name))
+            return ShapeId(name);
 
-        if (LooksLikePacketId(id) && _repository.ContainsPacket(id))
-            return PacketId(id);
+        if (ProtodefTypeFacts.IsPrimitive(name) || _nativeTypes.Contains(name))
+            return NativeId(name);
 
-        return TypeId(_knownTypes.Resolve(id));
+        if (LooksLikePacketId(name) && _repository.ContainsPacket(name))
+            return PacketId(name);
+
+        return TypeId(ResolveTypeName(name));
     }
 
     private string NormalizeOwnerId(string id)
     {
-        if (id.StartsWith("packet:", StringComparison.Ordinal) || id.StartsWith("type:", StringComparison.Ordinal))
+        if (id.StartsWith(ProtocolIdPrefixes.Packet, StringComparison.Ordinal))
             return id;
 
-        if (LooksLikePacketId(id) && _repository.ContainsPacket(id))
-            return PacketId(id);
+        var name = TypeLookup.StripPrefix(id);
 
-        return TypeId(_knownTypes.Resolve(id));
+        if (LooksLikePacketId(name) && _repository.ContainsPacket(name))
+            return PacketId(name);
+
+        return TypeId(ResolveTypeName(name));
     }
 
-    private static string? FirstPath(Dictionary<ProtocolRange, ProtodefType?> history) =>
+    private string ResolveTypeName(string name)
+    {
+        var direct = _typeLookup.Resolve(name);
+        return string.Equals(direct, name, StringComparison.Ordinal)
+            ? _knownTypes.Resolve(name)
+            : direct;
+    }
+
+    private bool IsKnownTarget(string normalized)
+    {
+        if (normalized.StartsWith(ProtocolIdPrefixes.Native, StringComparison.Ordinal))
+        {
+            var name = normalized[ProtocolIdPrefixes.Native.Length..];
+            return ProtodefTypeFacts.IsPrimitive(name) || _nativeTypes.Contains(name);
+        }
+
+        if (normalized.StartsWith(ProtocolIdPrefixes.Shape, StringComparison.Ordinal))
+            return ProtodefTypeFacts.IsShape(normalized[ProtocolIdPrefixes.Shape.Length..]);
+
+        return GetOwners().Any(owner => string.Equals(owner.Id, normalized, StringComparison.Ordinal));
+    }
+
+    private static string? FirstPath(IReadOnlyDictionary<ProtocolRange, ProtodefType?> history) =>
         history.Values.FirstOrDefault(type => type is not null)?.Path;
 
     private static bool MatchesKind(string value, string? targetKind) =>
@@ -272,69 +318,27 @@ public sealed class ProtocolUsageQueries
 
     private static int KindOrder(string kind) => kind switch
     {
-        "packet" => 0,
-        "type" => 0,
-        "shape" => 1,
-        "native" => 2,
-        _ => 9
+        ProtocolNodeKindExtensions.PacketKind => 0,
+        ProtocolNodeKindExtensions.NamedTypeUsageKind => 0,
+        ProtocolNodeKindExtensions.ShapeKind => 1,
+        ProtocolNodeKindExtensions.NativeTypeUsageKind => 2,
+        _ => UnknownKindOrder
     };
 
-    private static string RegistryId(string packetNamespace) => $"registry:{packetNamespace}";
-    private static string PacketId(string id) => $"packet:{id}";
-    private static string PacketId(string packetNamespace, string packetName) => $"packet:{packetNamespace}.{packetName}";
-    private static string PacketNamespaceFromId(string id) => string.Join('.', id["packet:".Length..].Split('.').Take(2));
+    private static string RegistryId(string packetNamespace) => $"{ProtocolIdPrefixes.Registry}{packetNamespace}";
+    private static string PacketId(string id) => $"{ProtocolIdPrefixes.Packet}{id}";
+    private static string PacketId(string packetNamespace, string packetName) => $"{ProtocolIdPrefixes.Packet}{packetNamespace}.{packetName}";
+    private static string PacketNamespaceFromId(string id) => string.Join('.', id[ProtocolIdPrefixes.Packet.Length..].Split('.').Take(2));
     private static string PacketNameFromId(string id) => id[(id.LastIndexOf('.') + 1)..];
-    private static string TypeId(string typeName) => $"type:{typeName}";
-    private static string NativeId(string typeName) => $"native:{typeName}";
-    private static string ShapeId(string kindName) => $"shape:{kindName}";
+    private static string TypeId(string typeName) => $"{ProtocolIdPrefixes.Type}{typeName}";
+    private static string NativeId(string typeName) => $"{ProtocolIdPrefixes.Native}{typeName}";
+    private static string ShapeId(string kindName) => $"{ProtocolIdPrefixes.Shape}{kindName}";
 
     private sealed record UsageOwner(
         string Id,
-        string Kind,
+        ProtocolNodeKind Kind,
         string Path,
-        Dictionary<ProtocolRange, ProtodefType?> History);
+        IReadOnlyDictionary<ProtocolRange, ProtodefType?> History);
 
-    private sealed record UsageTarget(string Id, string Kind, string Path, string Label);
+    private sealed record UsageTarget(string Id, ProtocolNodeKind Kind, string Path, string Label);
 }
-
-public sealed record UsageRecord(
-    string OwnerId,
-    string OwnerKind,
-    string OwnerPath,
-    string SourcePath,
-    string TargetId,
-    string TargetKind,
-    string TargetPath,
-    string TargetLabel,
-    string VersionRange,
-    string? FieldPath,
-    string? Case);
-
-public sealed record UsageSummary(
-    string TargetId,
-    string TargetKind,
-    string Label,
-    string Path,
-    int UsageCount,
-    int OwnerCount,
-    IReadOnlyCollection<string> VersionRanges);
-
-public sealed record DependencySummary(
-    string TargetId,
-    string TargetKind,
-    string Label,
-    string Path,
-    int UsageCount,
-    IReadOnlyCollection<string> VersionRanges,
-    IReadOnlyCollection<string> FieldPaths);
-
-public sealed record DependencyResult(
-    string Id,
-    string Kind,
-    string Path,
-    IReadOnlyCollection<DependencySummary> Dependencies);
-
-public sealed record TypeDependency(
-    string Name,
-    IReadOnlyList<string> Deps,
-    bool SelfRecursive);

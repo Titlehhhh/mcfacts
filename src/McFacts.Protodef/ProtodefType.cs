@@ -3,12 +3,6 @@ using System.Text.Json.Nodes;
 
 namespace Protodef;
 
-/// <summary>
-/// A node of the ProtoDef type model. Nodes are identities, not values: two separately built trees
-/// that describe the same wire format are different nodes with different <see cref="Parent"/>
-/// chains. Equality is therefore reference equality (no <c>Equals</c> or <c>==</c> overrides);
-/// structural comparison lives in <see cref="Comparers.ProtodefTypeStructuralComparer"/>.
-/// </summary>
 public abstract class ProtodefType : ICloneable
 {
     public virtual string ToJson()
@@ -16,10 +10,6 @@ public abstract class ProtodefType : ICloneable
         return ProtodefJsonWriter.ToJson(this);
     }
 
-    /// <summary>
-    /// The same JSON shape as <see cref="ToJson"/>, as a node that callers can embed in a larger
-    /// payload. This is the public door to the writer for the protocol layer.
-    /// </summary>
     public JsonNode? ToJsonNode()
     {
         return ProtodefJsonWriter.ToNode(this);
@@ -64,12 +54,6 @@ public abstract class ProtodefType : ICloneable
         return current;
     }
 
-    public T? GetByPath<T>(string path) where T : ProtodefType
-    {
-        return (T?)GetByPath(path);
-    }
-
-
     public abstract object Clone();
 
     public void OnDeserialized()
@@ -81,17 +65,67 @@ public abstract class ProtodefType : ICloneable
         }
     }
 
-    public virtual string? GetClrType()
+    public void ReparentChildren()
     {
-        return null;
+        foreach (var (name, child) in Children)
+        {
+            child.Parent = this;
+            child.ParentName = name;
+            child.ReparentChildren();
+        }
     }
 
-    /// <summary>
-    /// Replaces <paramref name="oldChild"/> with <paramref name="newChild"/> when it is one of this
-    /// node's children. <paramref name="oldChild"/> is matched by reference: structurally equal
-    /// siblings are different nodes and must not be swapped. <paramref name="key"/> may be null —
-    /// anonymous container fields have no name — in which case only the reference match applies.
-    /// </summary>
+    protected T FinishClone<T>(T clone, ProtodefType source) where T : ProtodefType
+    {
+        clone.Parent = source.Parent;
+        clone.ParentName = source.ParentName;
+        clone.ReparentChildren();
+        return clone;
+    }
+
+    protected static bool TrySelectChild(
+        string? key,
+        ProtodefType oldChild,
+        IEnumerable<KeyValuePair<string?, ProtodefType>> candidates,
+        out string? matchedKey)
+    {
+        ArgumentNullException.ThrowIfNull(oldChild);
+        matchedKey = null;
+        var matches = new List<string?>();
+        foreach (var candidate in candidates)
+        {
+            if (ReferenceEquals(candidate.Value, oldChild))
+                matches.Add(candidate.Key);
+        }
+
+        if (matches.Count == 0) return false;
+        if (matches.Count == 1)
+        {
+            matchedKey = matches[0];
+            return true;
+        }
+
+        if (key is not null && matches.Contains(key))
+        {
+            matchedKey = key;
+            return true;
+        }
+
+        return false;
+    }
+
+    protected void AttachChild(ProtodefType child, string? name)
+    {
+        child.Parent = this;
+        child.ParentName = name;
+    }
+
+    protected static void DetachChild(ProtodefType child)
+    {
+        child.Parent = null;
+        child.ParentName = null;
+    }
+
     public virtual bool TryReplaceChild(string? key, ProtodefType oldChild, ProtodefType newChild)
     {
         ArgumentNullException.ThrowIfNull(oldChild);

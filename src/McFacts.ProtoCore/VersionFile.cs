@@ -15,17 +15,21 @@ public class VersionFile
         return JsonSerializer.Deserialize(json, ProtoCoreJsonContext.Default.VersionFile)!;
     }
 
-    /// <summary>
-    /// Reads one <c>version.json</c> from the checkout.
-    /// </summary>
-    /// <remarks>
-    /// The file is a handful of bytes on local disk, so it is read into a string and parsed
-    /// synchronously: the async file and async streaming paths in <c>System.Text.Json</c> cost a
-    /// one-off tens of milliseconds on their first use in a process, and the catalogue reads
-    /// every <c>version.json</c> up front.
-    /// </remarks>
     public static VersionFile Read(AbsolutePath path)
     {
-        return Deserialize(File.ReadAllText(path.Value));
+        try
+        {
+            return Deserialize(File.ReadAllText(path.Value));
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            throw new ProtocolLoadException(
+                $"Failed to read '{path.Value}': {exception.Message}", exception);
+        }
+        catch (JsonException exception)
+        {
+            throw new ProtocolLoadException(
+                $"Failed to parse '{path.Value}': {exception.Message}", exception);
+        }
     }
 }

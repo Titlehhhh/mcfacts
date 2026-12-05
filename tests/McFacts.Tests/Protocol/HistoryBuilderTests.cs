@@ -5,11 +5,6 @@ using TruePath;
 
 namespace McFacts.Tests;
 
-/// <summary>
-/// <see cref="HistoryBuilder"/> walks every loaded protocol; it must not depend on particular
-/// protocol numbers being present in a type's history (the removed debug block looked up versions
-/// 768 and 769 for any path containing "MovementFlags").
-/// </summary>
 public class HistoryBuilderTests
 {
     [Fact]

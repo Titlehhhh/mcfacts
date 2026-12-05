@@ -29,10 +29,6 @@ public static class Extensions
         return null;
     }
 
-    /// <summary>
-    /// Resolves a custom type alias by following chains until a non-custom type is found.
-    /// Returns null if the chain cannot be resolved or leads to a cycle.
-    /// </summary>
     private static ProtodefType? ResolveAlias(ProtodefType start, string name)
     {
         var resolved = ResolveUpwards(start, name);
@@ -54,11 +50,6 @@ public static class Extensions
             or ProtodefString or ProtodefVoid or ProtodefNumericType
             or ProtodefPrefixedString;
 
-    /// <summary>
-    /// Walks the type tree and replaces ProtodefCustomType aliases that resolve to
-    /// simple primitives (VarInt, u8, string, etc.) with the actual primitive type.
-    /// Complex named types (Slot, GameProfile, etc.) are left as ProtodefCustomType.
-    /// </summary>
     private static void ResolvePrimitiveAliasesInPlace(ProtodefType root)
     {
         var stack = new Stack<ProtodefType>();
@@ -76,10 +67,10 @@ public static class Extensions
                     if (resolved is not null && IsDirectPrimitive(resolved))
                     {
                         var primitiveClone = (ProtodefType)resolved.Clone();
-                        current.TryReplaceChild(key, child, primitiveClone);
-                        // primitives have no meaningful children
+                        if (!current.TryReplaceChild(key, child, primitiveClone))
+                            throw new InvalidOperationException(
+                                $"Failed to replace alias '{custom.Name}' with a primitive at '{current.Path}'.");
                     }
-                    // else: complex named type — leave as ProtodefCustomType
                 }
                 else
                 {
@@ -89,13 +80,8 @@ public static class Extensions
         }
     }
 
-    /// <param name="type"></param>
     extension(ProtodefType type)
     {
-        /// <summary>
-        /// Creates a deep clone with primitive alias types resolved to their real primitives.
-        /// Complex named types (Slot, GameProfile, etc.) remain as ProtodefCustomType.
-        /// </summary>
         public ProtodefType CreatePrimitiveResolvedCopy()
         {
             if (type.Clone() is not ProtodefType clone)
@@ -111,240 +97,22 @@ public static class Extensions
 
         public void FixParentsRecursive()
         {
-            foreach (var (_, child) in type.Children)
-            {
-                child.Parent = type;
-                FixParentsRecursive(child);
-            }
+            type.ReparentChildren();
         }
 
-        /// <summary>
-        ///     Checks if the type is a variable long.
-        /// </summary>
-        /// <returns></returns>
-        public bool IsVarLong()
-        {
-            return type is ProtodefVarLong;
-        }
-
-        /// <summary>
-        ///     Checks if the type is a variable integer.
-        /// </summary>
-        /// <returns></returns>
-        public bool IsVarInt()
-        {
-            return type is ProtodefVarInt;
-        }
-
-        /// <summary>
-        ///     Checks if the type is a variable number.
-        /// </summary>
-        /// <returns></returns>
-        public bool IsVariableNumber()
-        {
-            return type.IsVarInt() || type.IsVarLong();
-        }
-
-        /// <summary>
-        ///     Checks if the type is a number.
-        /// </summary>
-        /// <returns></returns>
-        public bool IsNumber()
-        {
-            return type is ProtodefNumericType || type.IsVariableNumber();
-        }
-
-        /// <summary>
-        ///     Checks if the type is a boolean.
-        /// </summary>
-        /// <returns></returns>
-        private bool IsBool()
-        {
-            return type is ProtodefBool;
-        }
-
-        /// <summary>
-        ///     Checks if the type is a string.
-        /// </summary>
-        /// <returns></returns>
-        private bool IsString()
-        {
-            return type is ProtodefString;
-        }
-
-        /// <summary>
-        ///     Checks if the type is void.
-        /// </summary>
-        /// <returns></returns>
         public bool IsVoid()
         {
             return type is ProtodefVoid;
         }
 
-        /// <summary>
-        ///     Checks if the type is custom.
-        /// </summary>
-        /// <returns></returns>
-        public bool IsCustom()
-        {
-            return type is ProtodefCustomType;
-        }
-
-        /// <summary>
-        ///     Checks if the type is custom with a specified name.
-        /// </summary>
-        /// <param name="name"></param>
-        /// <returns></returns>
         public bool IsCustom(string name)
         {
             return IsCustom(type, [name]);
         }
 
-        /// <summary>
-        ///     Checks if the type is custom with a specified name.
-        /// </summary>
-        /// <param name="names"></param>
-        /// <returns></returns>
         public bool IsCustom(IEnumerable<string> names)
         {
             return type is ProtodefCustomType custom && names.Contains(custom.Name);
-        }
-
-        /// <summary>
-        ///     Checks if the type is a custom switch.
-        /// </summary>
-        /// <returns></returns>
-        public bool IsCustomSwitch()
-        {
-            return type is ProtodefCustomSwitch;
-        }
-
-        /// <summary>
-        ///     Checks if the type is a conditional type.
-        /// </summary>
-        /// <returns></returns>
-        public bool IsConditional()
-        {
-            return type is ProtodefSwitch or ProtodefOption;
-        }
-
-        /// <summary>
-        ///     Checks if the type is a structure type.
-        /// </summary>
-        /// <returns></returns>
-        public bool IsStructure()
-        {
-            return type is ProtodefArray or ProtodefContainer;
-        }
-
-        /// <summary>
-        ///     Checks if the type is a primitive type.
-        /// </summary>
-        /// <returns></returns>
-        public bool IsPrimitive()
-        {
-            return IsBool(type)
-                   || IsString(type)
-                   || IsVoid(type);
-        }
-
-        /// <summary>
-        ///     Checks if the type is a simple type.
-        /// </summary>
-        /// <returns></returns>
-        public bool IsSimple()
-        {
-            return type.IsPrimitive() ||
-                   type.IsNumber() ||
-                   type is ProtodefPrefixedString ||
-                   type.IsSimpleOption() ||
-                   type.IsSimpleArray();
-        }
-
-        /// <summary>
-        ///     Checks if the type is a simple option type.
-        /// </summary>
-        /// <returns></returns>
-        public bool IsSimpleOption()
-        {
-            if (type is ProtodefOption option) return option.Type.IsSimple();
-
-            return false;
-        }
-
-        /// <summary>
-        ///     Checks if the type is a simple array type.
-        /// </summary>
-        /// <returns></returns>
-        public bool IsSimpleArray()
-        {
-            if (type is ProtodefArray arr) return arr.Type.IsSimple();
-            return false;
-        }
-
-        /// <summary>
-        ///     Checks if the type is a bit field type.
-        /// </summary>
-        /// <returns></returns>
-        public bool IsBitField()
-        {
-            return type is ProtodefBitField;
-        }
-        /// <summary>
-        ///     Checks if the type is an array type.
-        /// </summary>
-        /// <returns></returns>
-        public bool IsArray()
-        {
-            return type is ProtodefArray;
-        }
-
-        /// <summary>
-        ///     Checks if the type is a container type.
-        /// </summary>
-        /// <returns></returns>
-        public bool IsContainer()
-        {
-            return type is ProtodefContainer;
-        }
-
-        /// <summary>
-        ///     Checks if the type is a switch type.
-        /// </summary>
-        /// <returns></returns>
-        public bool IsSwitch()
-        {
-            return type is ProtodefSwitch;
-        }
-
-        /// <summary>
-        ///     Checks if the type is a buffer type.
-        /// </summary>
-        /// <returns></returns>
-        public bool IsBuffer()
-        {
-            return type is ProtodefBuffer;
-        }
-
-        /// <summary>
-        ///     Checks if the type is a mapper type.
-        /// </summary>
-        /// <returns></returns>
-        public bool IsMapper()
-        {
-            return type is ProtodefMapper;
-        }
-
-        /// <summary>
-        ///     Checks if the type is a top bit set array type.
-        /// </summary>
-        /// <returns></returns>
-        public bool IsTopBitSetArray()
-        {
-            if (type is ProtodefTopBitSetTerminatedArray arr)
-                if (arr.Type.IsCustom())
-                    return true;
-            return false;
         }
     }
 }

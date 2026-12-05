@@ -3,10 +3,6 @@ using McFacts.Protocol.Serialization;
 
 namespace McFacts.Tests.Serialization;
 
-/// <summary>
-/// Pins the TOON shapes the encoder produces directly from a <see cref="JsonNode"/> tree: inline
-/// scalars, list arrays, tabular arrays, nesting, quoting and the root forms.
-/// </summary>
 public class ToonSerializerTests
 {
     private static string Encode(string json) => ToonSerializer.Encode(JsonNode.Parse(json));

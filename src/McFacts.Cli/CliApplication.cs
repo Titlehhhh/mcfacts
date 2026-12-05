@@ -1,30 +1,30 @@
 using System;
 using System.CommandLine;
 using System.CommandLine.Invocation;
+using System.CommandLine.Parsing;
+using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Reflection;
 using MinecraftData;
+using ProtoCore;
 
 namespace McFacts.Cli;
 
-/// <summary>
-/// Builds the command tree and turns every failure into one of the documented exit codes.
-/// </summary>
 internal static class CliApplication
 {
     internal const int Ok = 0;
 
-    /// <summary>Unexpected failure: a bug, not a condition of the request or the data.</summary>
     internal const int UnexpectedError = 1;
 
-    /// <summary>A request the CLI cannot honour: an unknown option value, a missing argument.</summary>
     internal const int InvalidArguments = 2;
 
     internal const int NotFound = 3;
     internal const int LoadError = 4;
 
-    /// <summary>The data loaded but failed its integrity check. Only <c>validate</c> reports it.</summary>
     internal const int ValidationFailed = 5;
+
+    private const string MissingCommandText = "Required command was not provided.";
 
     private const string Description = """
         Protocol facts for the Minecraft Java protocol, read from a minecraft-data checkout.
@@ -33,12 +33,11 @@ internal static class CliApplication
         """;
 
     private const string FilterDescription =
+        "Keep only ids that contain every '|'-separated token of this text. An empty filter keeps everything; a filter made only of '|' separators is invalid.";
+
+    private const string ChunkFilterDescription =
         "Keep only ids that contain every '|'-separated token of this text.";
 
-    /// <summary>
-    /// The package version, taken from the assembly metadata, so the tool version and the
-    /// package version cannot drift apart.
-    /// </summary>
     internal static string InformationalVersion { get; } =
         WithoutBuildMetadata(
             typeof(CliApplication).Assembly
@@ -48,44 +47,38 @@ internal static class CliApplication
 
     private static string WithoutBuildMetadata(string version)
     {
-        // The SDK appends "+<commit>" to the informational version when it can see the git
-        // repository; that build metadata is not part of the released version.
         var plus = version.IndexOf('+');
         return plus < 0 ? version : version[..plus];
     }
 
-    internal static int Run(string[] args)
+    internal static int Run(string[] args) => Run(args, Console.Out, Console.Error);
+
+    internal static int Run(string[] args, TextWriter output, TextWriter error)
     {
+        CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
+        CultureInfo.CurrentUICulture = CultureInfo.InvariantCulture;
+
         var root = BuildCommandTree(out var dataRoot);
         var parseResult = root.Parse(args);
 
-        // System.CommandLine reports bad input through ParseResult.Errors and
-        // would exit with 1. The CLI contract reserves 1 for unexpected
-        // failures, so bad input is reported here as 2 instead.
         if (parseResult.Errors.Count > 0)
-            return ReportInvalidArguments(parseResult);
+            return ReportInvalidArguments(parseResult, output, error);
 
         try
         {
             return parseResult.Invoke(new InvocationConfiguration
             {
-                // stdout carries the payload only; help, usage and diagnostics
-                // belong to stderr.
-                Output = Console.Error,
-                Error = Console.Error,
+                Output = output,
+                Error = error,
                 EnableDefaultExceptionHandler = false
             });
         }
         catch (Exception exception)
         {
-            return Report(exception, ExitCodeFor(exception));
+            return Report(exception, ExitCodeFor(exception), error);
         }
     }
 
-    /// <summary>
-    /// The command tree, exposed to tests so option rules can be checked without starting a
-    /// process. <paramref name="dataRoot"/> is the resolver the actions share.
-    /// </summary>
     internal static RootCommand BuildCommandTree(out DataRootResolver dataRoot)
     {
         var data = NewOption<string?>("--data",
@@ -94,34 +87,34 @@ internal static class CliApplication
 
         dataRoot = new DataRootResolver(data);
 
-        // The lambdas below capture this local rather than the out parameter.
         var resolver = dataRoot;
         var contexts = new ContextFactory(resolver, format);
 
         var root = new RootCommand(Description) { data, format };
 
-        // RootCommand adds the framework's --version; it is replaced below by an ordinary flag
-        // with an action that also describes the data checkout. One --version only.
         var stockVersion = root.Options.OfType<VersionOption>().FirstOrDefault();
         if (stockVersion is not null)
             root.Options.Remove(stockVersion);
 
         var version = NewOption<bool>("--version",
             "Print the tool version and a one-line description of the data checkout.");
-        version.Action = new VersionAction(data);
+        version.Action = new VersionAction(dataRoot);
         root.Add(version);
 
         CommandContext Context(ParseResult parseResult) => contexts.Create(parseResult);
 
-        Command NewCommand(string name, string description, params Option[] options)
+        Command NewCommand(string name, string description, params Option[] options) =>
+            NewCommandCore(name, description, includeFormat: true, options);
+
+        Command NewCommandCore(string name, string description, bool includeFormat, params Option[] options)
         {
             var command = new Command(name, description);
             foreach (var option in options)
                 command.Add(option);
 
-            // --data and --format are global: every command carries both so they
-            // are accepted before and after the command name.
-            command.Add(format);
+            if (includeFormat)
+                command.Add(format);
+
             command.Add(data);
             return command;
         }
@@ -185,7 +178,8 @@ internal static class CliApplication
         root.Add(type);
 
         var compositionId = new Argument<string>("packet-id") { Description = "Packet id, for example play.toClient.teams." };
-        var composition = NewCommand("composition", "Type ids a packet is composed of.");
+        var composition = NewCommand("composition",
+            "ProtoDef kinds and named type ids a packet is composed of.");
         composition.Add(compositionId);
         composition.SetAction(parseResult =>
             CliCommands.Composition(Context(parseResult), parseResult.GetRequiredValue(compositionId)));
@@ -211,7 +205,7 @@ internal static class CliApplication
         root.Add(ids);
 
         var chunksKind = NewOption<string?>("--kind", "Chunk kind: all (default), packet or type.");
-        var chunksFilter = NewOption<string?>("--filter", FilterDescription);
+        var chunksFilter = NewOption<string?>("--filter", ChunkFilterDescription);
         var chunksMaxChars = NewOption<int?>("--max-chars", "Maximum characters of the chunk text (default: 900).");
         var chunks = NewCommand("chunks", "RAG text chunks built from packets and types.",
             chunksKind, chunksFilter, chunksMaxChars);
@@ -230,12 +224,14 @@ internal static class CliApplication
         versions.SetAction(parseResult => CliCommands.Versions(Context(parseResult)));
         root.Add(versions);
 
-        var validate = NewCommand("validate",
-            "Check the data for missing or dangling packet schemas (problems on stderr, exit 5).");
+        var validate = NewCommandCore("validate",
+            "Check the data for missing or dangling packet schemas (problems on stderr, exit 5).",
+            includeFormat: false);
         validate.SetAction(parseResult => CliCommands.Validate(Context(parseResult)));
         root.Add(validate);
 
-        var entityTypesPv = NewOption<int?>("--pv", "Protocol version (default: the newest supported protocol version).");
+        var entityTypesPv = NewOption<int?>("--pv",
+            "Protocol version (default: the newest loaded protocol that has an entity registry).");
         var entityTypesFilter = NewOption<string?>("--filter", "Keep only entity names that contain this text.");
         var entityTypes = NewCommand("entity-types", "Entity type ids mapped to names for one protocol version.",
             entityTypesPv, entityTypesFilter);
@@ -262,27 +258,9 @@ internal static class CliApplication
             parseResult.GetValue(graphExcludeTypes)));
         root.Add(graph);
 
-        // `data` groups artifacts derived from a checkout; building the model cache is the
-        // first one. The cache makes the other commands skip parsing protocol.json.
-        var dataCommand = new Command("data", "Derived artifacts of the data checkout.");
-        dataCommand.Add(format);
-        dataCommand.Add(data);
-
-        var buildCache = new Command("build-cache",
-            "Build the precomputed protocol model cache next to the data checkout.");
-        buildCache.Add(format);
-        buildCache.Add(data);
-        buildCache.SetAction(parseResult => CliCommands.BuildCache(Context(parseResult)));
-        dataCommand.Add(buildCache);
-        root.Add(dataCommand);
-
         return root;
     }
 
-    /// <summary>
-    /// Maps the domain exception a command raised to the documented exit code. An exception that
-    /// is not one of the domain types is a bug: exit 1, never a user or data error.
-    /// </summary>
     internal static int ExitCodeFor(Exception exception) => exception switch
     {
         ProtocolValidationException => ValidationFailed,
@@ -292,54 +270,107 @@ internal static class CliApplication
         _ => UnexpectedError
     };
 
-    private static int Report(Exception exception, int exitCode)
+    private static int Report(Exception exception, int exitCode, TextWriter error)
     {
-        // Domain exceptions already carry a user-facing message; anything else is unexpected,
-        // and naming its type is what makes a bug report actionable.
+        if (exception is ProtocolLoadException loadException)
+        {
+            error.WriteLine(loadException.Message);
+            foreach (var detail in loadException.Details)
+                error.WriteLine(detail);
+
+            return exitCode;
+        }
+
         var message = exitCode == UnexpectedError
             ? $"{exception.GetType().Name}: {exception.Message}"
             : exception.Message;
 
-        Console.Error.WriteLine(message);
+        error.WriteLine(message);
         return exitCode;
     }
 
-    private static int ReportInvalidArguments(ParseResult parseResult)
+    private static int ReportInvalidArguments(ParseResult parseResult, TextWriter output, TextWriter error)
     {
-        // The framework's own parse-error action prints the messages and the
-        // usage text; it just exits with 1, which this CLI reserves for
-        // unexpected failures, so the code is replaced with 2 here.
+        if (IsMissingCommand(parseResult))
+        {
+            WriteMissingCommand(parseResult, output);
+            return InvalidArguments;
+        }
+
+        var numericError = FindNumericParseError(parseResult);
+        if (numericError is not null)
+        {
+            error.WriteLine(numericError);
+            return InvalidArguments;
+        }
+
         parseResult.Invoke(new InvocationConfiguration
         {
-            Output = Console.Error,
-            Error = Console.Error,
+            Output = output,
+            Error = error,
             EnableDefaultExceptionHandler = false
         });
 
         return InvalidArguments;
     }
 
+    private static bool IsMissingCommand(ParseResult parseResult) =>
+        parseResult.Errors.Count == 1
+        && parseResult.Errors[0].Message == MissingCommandText;
+
+    private static void WriteMissingCommand(ParseResult parseResult, TextWriter output)
+    {
+        output.WriteLine(MissingCommandText);
+        output.WriteLine();
+        parseResult.Invoke(new InvocationConfiguration
+        {
+            Output = output,
+            Error = TextWriter.Null,
+            EnableDefaultExceptionHandler = false
+        });
+    }
+
+    private static string? FindNumericParseError(ParseResult parseResult)
+    {
+        foreach (var error in parseResult.Errors)
+        {
+            if (error.SymbolResult is not OptionResult optionResult)
+                continue;
+
+            if (!IsIntegerOption(optionResult.Option))
+                continue;
+
+            var token = optionResult.Tokens.LastOrDefault();
+            if (token is null)
+                continue;
+
+            if (int.TryParse(token.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out _))
+                continue;
+
+            return $"Invalid option '{optionResult.Option.Name}': expected an integer, got '{token.Value}'.";
+        }
+
+        return null;
+    }
+
+    private static bool IsIntegerOption(Option option) =>
+        option.ValueType == typeof(int) || option.ValueType == typeof(int?);
+
     private static Option<T> NewOption<T>(string name, string description) =>
         new(name) { Description = description };
 
-    /// <summary>
-    /// Creates the one <see cref="CommandContext"/> of the run. A command action runs once, so the
-    /// first call is the only call; the format is validated there, before any handler body.
-    /// </summary>
     private sealed class ContextFactory(DataRootResolver dataRoots, Option<string?> formatOption)
     {
         internal CommandContext Create(ParseResult parseResult) =>
             CommandContext.Create(parseResult, dataRoots, formatOption);
     }
 
-    /// <summary>
-    /// The <c>--version</c> handler. The framework's action type is internal, so the option's
-    /// action is supplied through this thin adapter; it runs the normal command-shaped handler
-    /// and returns its exit code.
-    /// </summary>
-    private sealed class VersionAction(Option<string?> dataOption) : SynchronousCommandLineAction
+    private sealed class VersionAction(DataRootResolver dataRoots) : SynchronousCommandLineAction
     {
         public override int Invoke(ParseResult parseResult) =>
-            CliCommands.Version(parseResult.GetValue(dataOption));
+            CliCommands.Version(
+                dataRoots,
+                parseResult,
+                parseResult.InvocationConfiguration.Output ?? Console.Out);
     }
 }

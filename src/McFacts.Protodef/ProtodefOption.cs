@@ -20,27 +20,18 @@ public sealed class ProtodefOption : ProtodefType
 
     public override bool TryReplaceChild(string? key, ProtodefType oldChild, ProtodefType newChild)
     {
-        base.TryReplaceChild(key, oldChild, newChild);
-        if (ReferenceEquals(Type, oldChild) || key == "type")
-        {
-            Type = newChild;
-            return true;
-        }
+        ArgumentNullException.ThrowIfNull(newChild);
+        if (!TrySelectChild(key, oldChild, Children, out var matchedKey))
+            return false;
 
-        return false;
+        DetachChild(oldChild);
+        Type = newChild;
+        AttachChild(newChild, matchedKey);
+        return true;
     }
 
     public override object Clone()
     {
-        var owner = new ProtodefOption((ProtodefType)Type.Clone());
-        owner.Type.Parent = owner;
-        return owner;
-    }
-
-    public override string? GetClrType()
-    {
-        var netType = Type.GetClrType();
-        if (netType is not null) return netType + "?";
-        return null;
+        return FinishClone(new ProtodefOption((ProtodefType)Type.Clone()), this);
     }
 }

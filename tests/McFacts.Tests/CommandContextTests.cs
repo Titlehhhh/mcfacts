@@ -7,11 +7,6 @@ using MinecraftData;
 
 namespace McFacts.Tests;
 
-/// <summary>
-/// The request rules live in one place: <see cref="CommandContext"/> validates the output
-/// format, <see cref="OptionValues"/> validates enumerable values, and both answer with the
-/// documented invalid-args code before any data is read.
-/// </summary>
 public class CommandContextTests
 {
     private const string MissingCheckout = @"C:\definitely-not-a-mcfacts-checkout";
@@ -98,8 +93,6 @@ public class CommandContextTests
     [Fact]
     public void NamespaceAndDirectionRequirePvBeforeTheModelIsLoaded()
     {
-        // The checkout does not exist: reaching the loader would be a data error (4). The
-        // request check comes first, so the answer is a request error (2).
         var root = CliApplication.BuildCommandTree(out var dataRoot);
 
         var context = CommandContext.Create(
@@ -134,21 +127,13 @@ public class CommandContextTests
     }
 
     [Fact]
-    public void ValidateRejectsExplicitFormatBeforeReadingData()
+    public void ValidateDoesNotAcceptFormat()
     {
-        // The checkout does not exist; the --format check must fire first, so the answer is a
-        // request error (2), not a load error (4).
-        var root = CliApplication.BuildCommandTree(out var dataRoot);
+        var root = CliApplication.BuildCommandTree(out _);
+        var validate = root.Subcommands.Single(command => command.Name == "validate");
 
-        var context = CommandContext.Create(
-            root.Parse(["validate", "--format", "json", "--data", MissingCheckout]),
-            dataRoot,
-            FormatOption(root));
-
-        var exception = Assert.Throws<InvalidOptionValueException>(() => CliCommands.Validate(context));
-
-        Assert.Contains("does not accept --format", exception.Message, StringComparison.Ordinal);
-        Assert.Equal(CliApplication.InvalidArguments, CliApplication.ExitCodeFor(exception));
+        Assert.DoesNotContain(validate.Options, option => option.Name == "--format");
+        Assert.NotEmpty(root.Parse(["validate", "--format", "json"]).Errors);
     }
 
     [Fact]
@@ -171,6 +156,65 @@ public class CommandContextTests
         Assert.False(version is VersionOption);
         Assert.IsType<Option<bool>>(version);
         Assert.NotNull(version.Action);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-5)]
+    public void TopMustBeAPositiveInteger(int value)
+    {
+        var exception = Assert.Throws<InvalidOptionValueException>(() => OptionValues.Top(value));
+
+        Assert.Contains("--top", exception.Message, StringComparison.Ordinal);
+        Assert.Contains($"'{value}'", exception.Message, StringComparison.Ordinal);
+        Assert.Equal(CliApplication.InvalidArguments, CliApplication.ExitCodeFor(exception));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-5)]
+    public void MaxCharsMustBeAPositiveInteger(int value)
+    {
+        var exception = Assert.Throws<InvalidOptionValueException>(() => OptionValues.MaxChars(value));
+
+        Assert.Contains("--max-chars", exception.Message, StringComparison.Ordinal);
+        Assert.Equal(CliApplication.InvalidArguments, CliApplication.ExitCodeFor(exception));
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(0)]
+    public void ProtocolVersionMustBeAPositiveInteger(int value)
+    {
+        var exception = Assert.Throws<InvalidOptionValueException>(
+            () => OptionValues.ProtocolVersion(value));
+
+        Assert.Contains("--pv", exception.Message, StringComparison.Ordinal);
+        Assert.Equal(CliApplication.InvalidArguments, CliApplication.ExitCodeFor(exception));
+    }
+
+    [Fact]
+    public void AbsentNumericOptionsStayNull()
+    {
+        Assert.Null(OptionValues.Top(null));
+        Assert.Null(OptionValues.MaxChars(null));
+        Assert.Null(OptionValues.ProtocolVersion(null));
+    }
+
+    [Theory]
+    [InlineData("usage", "--top", "0")]
+    [InlineData("usage", "--top", "-5")]
+    [InlineData("chunks", "--max-chars", "-1")]
+    [InlineData("ids", "--pv", "-1")]
+    [InlineData("entity-types", "--pv", "0")]
+    public void NonPositiveNumericOptionsFailWithInvalidArgumentsBeforeReadingData(
+        string command,
+        string option,
+        string value)
+    {
+        var exitCode = CliApplication.Run([command, option, value, "--data", MissingCheckout]);
+
+        Assert.Equal(CliApplication.InvalidArguments, exitCode);
     }
 
     private static Option<string?> FormatOption(RootCommand root) =>

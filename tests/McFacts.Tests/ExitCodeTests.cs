@@ -2,15 +2,12 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using McFacts.Cli;
+using McFacts.Protocol.Loading;
 using MinecraftData;
 using ProtoCore;
 
 namespace McFacts.Tests;
 
-/// <summary>
-/// Every failure the command line can hit is mapped to one documented exit code, and the mapping
-/// is by domain type: a BCL exception is a bug, never a data or request error.
-/// </summary>
 public class ExitCodeTests
 {
     public static TheoryData<Exception, int> Cases => new()
@@ -39,6 +36,32 @@ public class ExitCodeTests
         var exception = new ProtocolLoadException("failed", new InvalidDataException("inner"));
 
         Assert.IsAssignableFrom<ProtocolDataException>(exception);
-        Assert.False(exception is InvalidOperationException);
+        Assert.Equal(CliApplication.LoadError, CliApplication.ExitCodeFor(exception));
+    }
+
+    [Fact]
+    public void UnreadableDataPathsIsADataError()
+    {
+        using var checkout = new CheckoutFixture();
+        File.WriteAllText(Path.Combine(checkout.DataPath, "dataPaths.json"), "{ not json");
+        var dataRoot = DataRoot.Resolve(checkout.Root, null);
+
+        var exception = Assert.ThrowsAny<ProtocolDataException>(
+            () => ProtocolDataLoader.LoadRepository(new ProtocolDataOptions(), dataRoot));
+
+        Assert.Equal(CliApplication.LoadError, CliApplication.ExitCodeFor(exception));
+    }
+
+    [Fact]
+    public void UnreadableVersionFileIsADataError()
+    {
+        using var checkout = new CheckoutFixture().WithPcVersions("1.16.2");
+        File.Delete(Path.Combine(checkout.DataPath, "pc", "1.16.2", "version.json"));
+        var dataRoot = DataRoot.Resolve(checkout.Root, null);
+
+        var exception = Assert.ThrowsAny<ProtocolDataException>(
+            () => ProtocolDataLoader.LoadRepository(new ProtocolDataOptions(), dataRoot));
+
+        Assert.Equal(CliApplication.LoadError, CliApplication.ExitCodeFor(exception));
     }
 }

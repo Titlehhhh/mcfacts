@@ -13,6 +13,7 @@ public sealed class ProtocolQueryService
 {
     private readonly IProtocolRepository _repository;
     private readonly ComplexityThresholds _thresholds;
+    private readonly TypeLookup _typeLookup;
 
     public ProtocolQueryService(
         IProtocolRepository repository,
@@ -20,15 +21,17 @@ public sealed class ProtocolQueryService
     {
         _repository = repository;
         _thresholds = thresholds ?? new ComplexityThresholds();
+        _typeLookup = new TypeLookup(repository.GetTypes());
     }
 
     public IReadOnlyDictionary<string, string[]> GetPackets(string? filter = null)
     {
+        var parsed = RecordFilter.Parse(filter);
         var packets = _repository.GetPackets()
             .ToDictionary(
                 kv => kv.Key,
                 kv => kv.Value
-                    .Where(p => MatchesFilter($"{kv.Key}.{p.Key}", filter))
+                    .Where(p => parsed.Matches($"{kv.Key}.{p.Key}"))
                     .Select(p => p.Key)
                     .OrderBy(name => name, StringComparer.Ordinal)
                     .ToArray());
@@ -40,8 +43,9 @@ public sealed class ProtocolQueryService
 
     public string[] GetTypes(string? filter = null)
     {
+        var parsed = RecordFilter.Parse(filter);
         return _repository.GetTypes()
-            .Where(id => MatchesFilter(id, filter))
+            .Where(id => parsed.Matches(id))
             .OrderBy(id => id, StringComparer.Ordinal)
             .ToArray();
     }
@@ -58,19 +62,12 @@ public sealed class ProtocolQueryService
         foreach (var typeId in _repository.GetTypes())
         {
             var kind = "unknown";
-            try
+            var typeHistory = _repository.GetTypeHistory(typeId);
+            foreach (var (_, protodefType) in typeHistory.History)
             {
-                var typeHistory = _repository.GetTypeHistory(typeId);
-                foreach (var (_, protodefType) in typeHistory.History)
-                {
-                    if (protodefType is null) continue;
-                    kind = ProtodefTypeAnalyzer.GetKindName(protodefType);
-                    break;
-                }
-            }
-            catch
-            {
-                kind = "error";
+                if (protodefType is null) continue;
+                kind = ProtodefTypeAnalyzer.GetKindName(protodefType);
+                break;
             }
 
             if (!grouped.TryGetValue(kind, out var values))
@@ -100,13 +97,14 @@ public sealed class ProtocolQueryService
 
     public SchemaResult GetTypeSchema(string id, OutputFormat format)
     {
-        var type = _repository.GetTypeHistory(id);
+        var canonical = _typeLookup.Resolve(id);
+        var type = _repository.GetTypeHistory(canonical);
         var supported = _repository.GetSupportedProtocols();
         var json = ProtocolSchemaSerializer.ToJsonNode(type.History, supported);
         var score = PacketComplexityScorer.Compute(type.History);
 
         return new SchemaResult(
-            Id: id,
+            Id: type.Id,
             Name: type.Name,
             Schema: ProtocolSchemaSerializer.Serialize(json, format),
             ComplexityScore: score,
@@ -152,7 +150,7 @@ public sealed class ProtocolQueryService
         var entries = new List<PacketIdMapEntry>();
         foreach (var (packetNamespace, packetMap) in _repository.GetPackets())
         {
-            if (!MatchesNamespace(packetNamespace, ns, direction)) continue;
+            if (!ProtodefTypeFacts.MatchesNamespace(packetNamespace, ns, direction)) continue;
 
             foreach (var (name, def) in packetMap)
             {
@@ -180,16 +178,6 @@ public sealed class ProtocolQueryService
             Packets: ordered);
     }
 
-    private static bool MatchesNamespace(string packetNamespace, string? ns, string? direction)
-    {
-        if (!string.IsNullOrWhiteSpace(ns)
-            && !packetNamespace.Equals(ns, StringComparison.Ordinal)
-            && !packetNamespace.StartsWith(ns + ".", StringComparison.Ordinal)) return false;
-        if (!string.IsNullOrWhiteSpace(direction)
-            && !packetNamespace.EndsWith("." + direction, StringComparison.Ordinal)) return false;
-        return true;
-    }
-
     public string[] GetPacketComposition(string id)
     {
         var packet = _repository.GetPacket(id);
@@ -206,60 +194,44 @@ public sealed class ProtocolQueryService
 
     public ProtocolStats GetStats()
     {
-        int total = 0, tiny = 0, easy = 0, medium = 0, heavy = 0;
         var byNamespace = new SortedDictionary<string, ProtocolNamespaceStats>(StringComparer.Ordinal);
         var packets = new List<ProtocolPacketStats>();
+        var totals = TierTally.Empty;
 
         foreach (var (ns, packetMap) in _repository.GetPackets())
         {
-            int nsTotal = 0, nsTiny = 0, nsEasy = 0, nsMedium = 0, nsHeavy = 0;
-            foreach (var (name, def) in packetMap)
-            {
-                var score = PacketComplexityScorer.Compute(def.History);
-                var tier = _thresholds.Classify(score);
-                var tierLabel = tier.ToLabel();
-                total++;
-                nsTotal++;
-                switch (tier)
-                {
-                    case ComplexityTier.Tiny:
-                        tiny++;
-                        nsTiny++;
-                        break;
-                    case ComplexityTier.Easy:
-                        easy++;
-                        nsEasy++;
-                        break;
-                    case ComplexityTier.Medium:
-                        medium++;
-                        nsMedium++;
-                        break;
-                    default:
-                        heavy++;
-                        nsHeavy++;
-                        break;
-                }
+            var counted = CountPackets(ns, packetMap, packets);
+            if (counted is null)
+                continue;
 
-                packets.Add(new ProtocolPacketStats($"{ns}.{name}", score, tierLabel));
-            }
-
-            byNamespace[ns] = new ProtocolNamespaceStats(ns, nsTotal, nsTiny, nsEasy, nsMedium, nsHeavy);
+            byNamespace[ns] = counted;
+            totals = totals.Plus(counted);
         }
 
         return new ProtocolStats(
-            total,
-            new ProtocolTierStats(tiny, easy, medium, heavy),
+            totals.Total,
+            new ProtocolTierStats(totals.Tiny, totals.Easy, totals.Medium, totals.Heavy),
             byNamespace.Values.ToArray(),
             packets.OrderBy(packet => packet.Id, StringComparer.Ordinal).ToArray());
     }
 
-    /// <summary>
-    /// Orders every named type from simplest to most complex by a topological layering of the
-    /// type-to-type dependency graph. Strongly-connected components (genuinely recursive/mutually
-    /// dependent types such as Slot &lt;-&gt; SlotComponent) are condensed into a single group so the
-    /// graph is layerable; each type's layer = 1 + max(layer of its dependencies). Within a layer,
-    /// types are ordered by structural complexity score. Layer 0 depends only on native/shape kinds.
-    /// </summary>
+    private ProtocolNamespaceStats? CountPackets(
+        string ns,
+        Dictionary<string, PacketDefinition> packetMap,
+        List<ProtocolPacketStats> packets)
+    {
+        var tally = TierTally.Empty;
+        foreach (var (name, def) in packetMap)
+        {
+            var score = PacketComplexityScorer.Compute(def.History);
+            var tier = _thresholds.Classify(score);
+            tally = tally.Count(tier);
+            packets.Add(new ProtocolPacketStats($"{ns}.{name}", score, tier.ToLabel()));
+        }
+
+        return tally.ForNamespace(ns);
+    }
+
     public BuildOrderResult GetBuildOrder()
     {
         var edges = new ProtocolUsageQueries(_repository).GetTypeDependencies();
@@ -274,54 +246,18 @@ public sealed class ProtocolQueryService
         var tier = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var name in names)
         {
-            var s = PacketComplexityScorer.Compute(_repository.GetTypeHistory(name).History);
-            score[name] = s;
-            tier[name] = _thresholds.Classify(s).ToLabel();
+            var computed = PacketComplexityScorer.Compute(_repository.GetTypeHistory(name).History);
+            score[name] = computed;
+            tier[name] = _thresholds.Classify(computed).ToLabel();
         }
 
-        // Condense strongly-connected components so the cyclic core becomes one node in a DAG.
         var sccs = TarjanScc(names, deps);
-        var sccOf = new Dictionary<string, int>(StringComparer.Ordinal);
-        for (var i = 0; i < sccs.Count; i++)
-            foreach (var name in sccs[i])
-                sccOf[name] = i;
-
-        var compDeps = new Dictionary<int, HashSet<int>>();
-        for (var i = 0; i < sccs.Count; i++) compDeps[i] = new HashSet<int>();
-        foreach (var name in names)
-            foreach (var dep in deps[name])
-                if (sccOf[dep] != sccOf[name])
-                    compDeps[sccOf[name]].Add(sccOf[dep]);
-
-        // Longest-path layering over the (acyclic) condensation.
-        var compLayer = new Dictionary<int, int>();
-        int LayerOf(int comp)
-        {
-            if (compLayer.TryGetValue(comp, out var cached)) return cached;
-            var max = -1;
-            foreach (var dep in compDeps[comp]) max = Math.Max(max, LayerOf(dep));
-            return compLayer[comp] = max + 1;
-        }
-        for (var i = 0; i < sccs.Count; i++) LayerOf(i);
-
-        var sccMinScore = new Dictionary<int, int>();
-        for (var i = 0; i < sccs.Count; i++) sccMinScore[i] = sccs[i].Min(name => score[name]);
-
-        // Keep members of a recursive group contiguous: order by (layer, group min score, group, score, name).
-        var ordered = names
-            .OrderBy(name => compLayer[sccOf[name]])
-            .ThenBy(name => sccMinScore[sccOf[name]])
-            .ThenBy(name => sccOf[name])
-            .ThenBy(name => score[name])
-            .ThenBy(name => name, StringComparer.Ordinal)
-            .ToArray();
-
-        // Renumber SCC ids into stable, sequential group ids following output order.
-        var groupRemap = new Dictionary<int, int>();
-        var nextGroup = 0;
-        foreach (var name in ordered)
-            if (!groupRemap.ContainsKey(sccOf[name]))
-                groupRemap[sccOf[name]] = nextGroup++;
+        var sccOf = MapComponents(sccs);
+        var compDeps = BuildComponentDependencies(names, deps, sccOf, sccs.Count);
+        var compLayer = ComputeLayers(compDeps, sccs.Count);
+        var sccMinScore = MinScorePerComponent(sccs, score);
+        var ordered = OrderNames(names, sccOf, compLayer, sccMinScore, score);
+        var groupRemap = RemapGroups(ordered, sccOf);
 
         var entries = ordered
             .Select(name => new BuildOrderEntry(
@@ -338,7 +274,105 @@ public sealed class ProtocolQueryService
         return new BuildOrderResult(entries.Length, layerCount, entries);
     }
 
-    /// <summary>Tarjan's strongly-connected-components over a bare-name adjacency map.</summary>
+    private static Dictionary<string, int> MapComponents(IReadOnlyList<List<string>> components)
+    {
+        var componentOf = new Dictionary<string, int>(StringComparer.Ordinal);
+        for (var i = 0; i < components.Count; i++)
+            foreach (var name in components[i])
+                componentOf[name] = i;
+
+        return componentOf;
+    }
+
+    private static Dictionary<int, HashSet<int>> BuildComponentDependencies(
+        IReadOnlyList<string> names,
+        IReadOnlyDictionary<string, IReadOnlyList<string>> deps,
+        IReadOnlyDictionary<string, int> componentOf,
+        int componentCount)
+    {
+        var componentDeps = new Dictionary<int, HashSet<int>>();
+        for (var i = 0; i < componentCount; i++)
+            componentDeps[i] = new HashSet<int>();
+
+        foreach (var name in names)
+            AddComponentDependencies(componentDeps, name, deps[name], componentOf);
+
+        return componentDeps;
+    }
+
+    private static void AddComponentDependencies(
+        Dictionary<int, HashSet<int>> componentDeps,
+        string name,
+        IReadOnlyList<string> dependencies,
+        IReadOnlyDictionary<string, int> componentOf)
+    {
+        foreach (var dep in dependencies)
+            if (componentOf[dep] != componentOf[name])
+                componentDeps[componentOf[name]].Add(componentOf[dep]);
+    }
+
+    private static Dictionary<int, int> ComputeLayers(
+        IReadOnlyDictionary<int, HashSet<int>> componentDeps,
+        int componentCount)
+    {
+        var layers = new Dictionary<int, int>();
+
+        int LayerOf(int component)
+        {
+            if (layers.TryGetValue(component, out var cached)) return cached;
+            var max = -1;
+            foreach (var dep in componentDeps[component]) max = Math.Max(max, LayerOf(dep));
+            return layers[component] = max + 1;
+        }
+
+        for (var i = 0; i < componentCount; i++) LayerOf(i);
+
+        return layers;
+    }
+
+    private static Dictionary<int, int> MinScorePerComponent(
+        IReadOnlyList<List<string>> components,
+        IReadOnlyDictionary<string, int> score)
+    {
+        var minScore = new Dictionary<int, int>();
+        for (var i = 0; i < components.Count; i++)
+            minScore[i] = components[i].Min(name => score[name]);
+
+        return minScore;
+    }
+
+    private static string[] OrderNames(
+        IEnumerable<string> names,
+        IReadOnlyDictionary<string, int> componentOf,
+        IReadOnlyDictionary<int, int> componentLayer,
+        IReadOnlyDictionary<int, int> componentMinScore,
+        IReadOnlyDictionary<string, int> score) =>
+        names
+            .OrderBy(name => componentLayer[componentOf[name]])
+            .ThenBy(name => componentMinScore[componentOf[name]])
+            .ThenBy(name => componentOf[name])
+            .ThenBy(name => score[name])
+            .ThenBy(name => name, StringComparer.Ordinal)
+            .ToArray();
+
+    private static Dictionary<int, int> RemapGroups(
+        IEnumerable<string> ordered,
+        IReadOnlyDictionary<string, int> componentOf)
+    {
+        var remap = new Dictionary<int, int>();
+        var nextGroup = 0;
+        foreach (var name in ordered)
+        {
+            if (remap.ContainsKey(componentOf[name]))
+                continue;
+
+            remap[componentOf[name]] = nextGroup;
+            nextGroup++;
+        }
+
+        return remap;
+    }
+
     private static List<List<string>> TarjanScc(
         IReadOnlyList<string> nodes,
         IReadOnlyDictionary<string, IReadOnlyList<string>> adjacency)
@@ -391,76 +425,27 @@ public sealed class ProtocolQueryService
         return components;
     }
 
-    private static bool MatchesFilter(string value, string? filter)
+    private readonly record struct TierTally(int Total, int Tiny, int Easy, int Medium, int Heavy)
     {
-        if (string.IsNullOrWhiteSpace(filter)) return true;
-        var tokens = filter.Split('|', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        return tokens.All(token => value.Contains(token, StringComparison.OrdinalIgnoreCase));
+        public static TierTally Empty { get; } = new(0, 0, 0, 0, 0);
+
+        public TierTally Count(ComplexityTier tier) => tier switch
+        {
+            ComplexityTier.Tiny => this with { Total = Total + 1, Tiny = Tiny + 1 },
+            ComplexityTier.Easy => this with { Total = Total + 1, Easy = Easy + 1 },
+            ComplexityTier.Medium => this with { Total = Total + 1, Medium = Medium + 1 },
+            _ => this with { Total = Total + 1, Heavy = Heavy + 1 }
+        };
+
+        public TierTally Plus(ProtocolNamespaceStats other) =>
+            new(
+                Total + other.Total,
+                Tiny + other.Tiny,
+                Easy + other.Easy,
+                Medium + other.Medium,
+                Heavy + other.Heavy);
+
+        public ProtocolNamespaceStats? ForNamespace(string ns) =>
+            Total == 0 ? null : new ProtocolNamespaceStats(ns, Total, Tiny, Easy, Medium, Heavy);
     }
 }
-
-public sealed record SchemaResult(
-    string Id,
-    string Name,
-    string Schema,
-    int ComplexityScore,
-    string Tier);
-
-public sealed record PacketIdRangeEntry(string Versions, string Hex, int Dec);
-
-public sealed record PacketIdsResult(
-    string Id,
-    string Name,
-    IReadOnlyList<PacketIdRangeEntry> Ranges);
-
-public sealed record ProtocolVersionEntryResult(
-    int Protocol,
-    IReadOnlyList<string> Versions,
-    string Display);
-
-public sealed record ProtocolVersionsResult(
-    int Count,
-    int From,
-    int To,
-    IReadOnlyList<ProtocolVersionEntryResult> Protocols);
-
-public sealed record PacketIdMapEntry(string Id, string Hex, int Dec);
-
-public sealed record PacketIdMapResult(
-    int ProtocolVersion,
-    string? Ns,
-    string? Direction,
-    int Count,
-    IReadOnlyList<PacketIdMapEntry> Packets);
-
-public sealed record ProtocolTierStats(int Tiny, int Easy, int Medium, int Heavy);
-
-public sealed record ProtocolNamespaceStats(
-    string Ns,
-    int Total,
-    int Tiny,
-    int Easy,
-    int Medium,
-    int Heavy);
-
-public sealed record ProtocolPacketStats(string Id, int Score, string Tier);
-
-public sealed record ProtocolStats(
-    int Total,
-    ProtocolTierStats Tiers,
-    IReadOnlyCollection<ProtocolNamespaceStats> ByNamespace,
-    IReadOnlyCollection<ProtocolPacketStats> Packets);
-
-public sealed record BuildOrderResult(
-    int TypeCount,
-    int LayerCount,
-    IReadOnlyList<BuildOrderEntry> Types);
-
-public sealed record BuildOrderEntry(
-    string Name,
-    int Layer,
-    int Group,
-    bool Recursive,
-    int Score,
-    string Tier,
-    IReadOnlyList<string> Deps);

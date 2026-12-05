@@ -16,6 +16,6 @@ public sealed class ProtodefCustomType : ProtodefType
 
     public override object Clone()
     {
-        return new ProtodefCustomType(Name);
+        return FinishClone(new ProtodefCustomType(Name), this);
     }
 }

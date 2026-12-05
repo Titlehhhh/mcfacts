@@ -7,13 +7,8 @@ public sealed class ProtodefVarInt : ProtodefType
         return "varint";
     }
 
-    public override string? GetClrType()
-    {
-        return "int";
-    }
-
     public override object Clone()
     {
-        return new ProtodefVarInt();
+        return FinishClone(new ProtodefVarInt(), this);
     }
 }

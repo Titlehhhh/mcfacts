@@ -8,10 +8,6 @@ using System.Text.Json.Nodes;
 
 namespace McFacts.Protocol.Serialization;
 
-/// <summary>
-/// Minimal TOON encoder that reproduces the byte-for-byte output of the encoder this replaced
-/// for the mcfacts payloads: inline arrays, list arrays, tabular arrays, objects and scalars.
-/// </summary>
 internal static class ToonWriter
 {
     private static readonly JavaScriptEncoder Encoder = JavaScriptEncoder.Default;
@@ -62,8 +58,6 @@ internal static class ToonWriter
         }
     }
 
-    // Writes "[N]...:" and whatever follows it. `indent` is the indentation of the line the header
-    // sits on; children are written at indent + 2.
     private static void WriteArrayBody(JsonArray array, int indent, StringBuilder sb, bool indentAlreadyWritten)
     {
         var length = array.Count;
@@ -143,7 +137,6 @@ internal static class ToonWriter
             {
                 var start = sb.Length;
                 WriteObject((JsonObject)item!, indent + 2, sb);
-                // Replace the first property's leading indentation with "- ".
                 if (sb.Length > start)
                 {
                     var prefix = indent + 2;

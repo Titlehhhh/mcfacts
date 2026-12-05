@@ -12,17 +12,14 @@ namespace McFacts.Protocol.Graph;
 
 public sealed class ProtocolGraphBuilder
 {
+    private const int TopRankCount = 25;
+    private const int UnknownKindOrder = 9;
+
     private readonly IProtocolRepository _repository;
     private readonly ComplexityThresholds _thresholds;
     private readonly HashSet<string> _nativeTypes;
     private readonly HashSet<string> _knownTypes;
     private readonly KnownTypeResolver _knownTypeResolver;
-    private readonly Dictionary<string, ProtocolGraphNode> _nodes = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, ProtocolGraphEdge> _edges = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, HashSet<string>> _namedTypePacketRefs = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, int> _shapeRefs = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, int> _packetsByTier = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, HashSet<string>> _nodeRanges = new(StringComparer.Ordinal);
 
     public ProtocolGraphBuilder(IProtocolRepository repository, ComplexityThresholds? thresholds = null)
     {
@@ -35,42 +32,43 @@ public sealed class ProtocolGraphBuilder
 
     public ProtocolGraph Build(string? ns = null, string? direction = null, bool includeTypeDefinitions = true)
     {
-        // Build() is a query over immutable data: it has to answer the same thing every time it is
-        // called. The accumulated node/edge/stat collections are instance state, so they are reset
-        // here instead of being merged into the previous build.
-        _nodes.Clear();
-        _edges.Clear();
-        _namedTypePacketRefs.Clear();
-        _shapeRefs.Clear();
-        _packetsByTier.Clear();
-        _nodeRanges.Clear();
+        var context = new GraphBuildContext(ns);
 
         foreach (var (packetNamespace, packets) in _repository.GetPackets().OrderBy(x => x.Key, StringComparer.Ordinal))
         {
             if (!ProtodefTypeFacts.MatchesNamespace(packetNamespace, ns, direction)) continue;
 
             foreach (var (packetName, packet) in packets.OrderBy(x => x.Key, StringComparer.Ordinal))
-                AddPacket(packetNamespace, packetName, packet);
+                AddPacket(context, packetNamespace, packetName, packet);
         }
 
         if (includeTypeDefinitions)
         {
             foreach (var typeId in _repository.GetTypes().OrderBy(x => x, StringComparer.Ordinal))
-                AddTypeDefinition(typeId);
+            {
+                if (!MatchesTypeNamespace(context, typeId)) continue;
+                AddTypeDefinition(context, typeId);
+            }
         }
 
-        var nodes = _nodes.Values
+        var nodes = context.Nodes.Values
             .Select(n => n with
             {
-                ReuseCount = n.Kind == "namedType" && _namedTypePacketRefs.TryGetValue(n.Id, out var refs) ? refs.Count : n.ReuseCount,
-                VersionRanges = _nodeRanges.TryGetValue(n.Id, out var ranges) ? ranges.OrderBy(x => x, StringComparer.Ordinal).ToArray() : n.VersionRanges
+                Label = ProtocolNodeLabels.ForId(n.Id),
+                ReuseCount = n.Kind == ProtocolNodeKind.NamedType.GraphKind()
+                    && context.NamedTypePacketRefs.TryGetValue(n.Id, out var refs)
+                        ? refs.Count
+                        : n.ReuseCount,
+                VersionRanges = context.NodeRanges.TryGetValue(n.Id, out var ranges)
+                    ? ranges.OrderBy(x => x, StringComparer.Ordinal).ToArray()
+                    : n.VersionRanges
             })
             .OrderBy(n => KindOrder(n.Kind))
             .ThenByDescending(n => n.ReuseCount)
             .ThenBy(n => n.Id, StringComparer.Ordinal)
             .ToArray();
 
-        var edges = _edges.Values
+        var edges = context.Edges.Values
             .OrderBy(e => e.From, StringComparer.Ordinal)
             .ThenBy(e => e.To, StringComparer.Ordinal)
             .ThenBy(e => e.FieldPath, StringComparer.Ordinal)
@@ -78,40 +76,40 @@ public sealed class ProtocolGraphBuilder
             .ToArray();
 
         var stats = new ProtocolGraphStats(
-            PacketCount: nodes.Count(n => n.Kind == "packet"),
-            NamedTypeCount: nodes.Count(n => n.Kind == "namedType"),
-            NativeTypeCount: nodes.Count(n => n.Kind == "nativeType"),
-            ShapeCount: nodes.Count(n => n.Kind == "shape"),
+            PacketCount: nodes.Count(n => n.Kind == ProtocolNodeKind.Packet.GraphKind()),
+            NamedTypeCount: nodes.Count(n => n.Kind == ProtocolNodeKind.NamedType.GraphKind()),
+            NativeTypeCount: nodes.Count(n => n.Kind == ProtocolNodeKind.NativeType.GraphKind()),
+            ShapeCount: nodes.Count(n => n.Kind == ProtocolNodeKind.Shape.GraphKind()),
             EdgeCount: edges.Length,
-            TopNamedTypes: _namedTypePacketRefs
-                .Select(kv => new ProtocolGraphRank(kv.Key, LabelFromNodeId(kv.Key), kv.Value.Count))
+            TopNamedTypes: context.NamedTypePacketRefs
+                .Select(kv => new ProtocolGraphRank(kv.Key, ProtocolNodeLabels.ForId(kv.Key), kv.Value.Count))
                 .OrderByDescending(x => x.Count)
                 .ThenBy(x => x.Label, StringComparer.Ordinal)
-                .Take(25)
+                .Take(TopRankCount)
                 .ToArray(),
-            TopShapes: _shapeRefs
-                .Select(kv => new ProtocolGraphRank(ShapeId(kv.Key), kv.Key, kv.Value))
+            TopShapes: context.ShapeOwners
+                .Select(kv => new ProtocolGraphRank(ShapeId(kv.Key), kv.Key, kv.Value.Count))
                 .OrderByDescending(x => x.Count)
                 .ThenBy(x => x.Label, StringComparer.Ordinal)
-                .Take(25)
+                .Take(TopRankCount)
                 .ToArray(),
-            PacketsByTier: new SortedDictionary<string, int>(_packetsByTier, StringComparer.Ordinal));
+            PacketsByTier: new SortedDictionary<string, int>(context.PacketsByTier, StringComparer.Ordinal));
 
         return new ProtocolGraph(nodes, edges, stats);
     }
 
-    private void AddPacket(string packetNamespace, string packetName, PacketDefinition packet)
+    private void AddPacket(GraphBuildContext context, string packetNamespace, string packetName, PacketDefinition packet)
     {
         var id = PacketId(packetNamespace, packetName);
         var score = PacketComplexityScorer.Compute(packet.History);
         var tier = _thresholds.Classify(score).ToLabel();
-        Increment(_packetsByTier, tier);
+        Increment(context.PacketsByTier, tier);
 
         var parts = packetNamespace.Split('.', 2);
-        AddNode(new ProtocolGraphNode(
+        AddNode(context, new ProtocolGraphNode(
             Id: id,
-            Label: packetName,
-            Kind: "packet",
+            Label: ProtocolNodeLabels.ForId(id),
+            Kind: ProtocolNodeKind.Packet.GraphKind(),
             ComplexityScore: score,
             Tier: tier,
             Namespace: parts.ElementAtOrDefault(0),
@@ -120,25 +118,23 @@ public sealed class ProtocolGraphBuilder
 
         foreach (var (range, type) in packet.History)
         {
-            AddRange(id, ProtodefTypeFacts.RangeLabel(range));
+            AddRange(context, id, ProtodefTypeFacts.RangeLabel(range));
             if (type is null) continue;
-            ScanTree(id, type.CreatePrimitiveResolvedCopy(), packetSourceId: id, range: ProtodefTypeFacts.RangeLabel(range), path: "");
+            ScanTree(context, id, type.CreatePrimitiveResolvedCopy(), packetSourceId: id, range: ProtodefTypeFacts.RangeLabel(range), path: "");
         }
     }
 
-    private void AddTypeDefinition(string typeId)
+    private void AddTypeDefinition(GraphBuildContext context, string typeId)
     {
-        TypeHistory history;
-        try { history = _repository.GetTypeHistory(typeId); }
-        catch { return; }
+        var history = _repository.GetTypeHistory(typeId);
 
         var score = PacketComplexityScorer.Compute(history.History);
         var tier = _thresholds.Classify(score).ToLabel();
         var nodeId = NamedTypeId(typeId);
-        AddNode(new ProtocolGraphNode(
+        AddNode(context, new ProtocolGraphNode(
             Id: nodeId,
-            Label: typeId,
-            Kind: "namedType",
+            Label: ProtocolNodeLabels.ForId(nodeId),
+            Kind: ProtocolNodeKind.NamedType.GraphKind(),
             ComplexityScore: score,
             Tier: tier,
             Known: true,
@@ -146,78 +142,79 @@ public sealed class ProtocolGraphBuilder
 
         foreach (var (range, type) in history.History)
         {
-            AddRange(nodeId, ProtodefTypeFacts.RangeLabel(range));
+            AddRange(context, nodeId, ProtodefTypeFacts.RangeLabel(range));
             if (type is null) continue;
-            ScanTree(nodeId, type.CreatePrimitiveResolvedCopy(), packetSourceId: null, range: ProtodefTypeFacts.RangeLabel(range), path: "");
+            ScanTree(context, nodeId, type.CreatePrimitiveResolvedCopy(), packetSourceId: null, range: ProtodefTypeFacts.RangeLabel(range), path: "");
         }
     }
 
-    private void ScanTree(string ownerId, ProtodefType type, string? packetSourceId, string range, string path)
+    private void ScanTree(GraphBuildContext context, string ownerId, ProtodefType type, string? packetSourceId, string range, string path)
     {
-        ProtodefTypeFacts.VisitAll(type, path, ProtodefTypeFacts.DottedChildPath, (node, nodePath, _) =>
+        ProtodefTypeFacts.VisitAll(type, path, ProtodefTypeFacts.DottedChildPath, (node, nodePath, depth, switchCase) =>
         {
             var kindName = ProtodefTypeFacts.KindName(node);
-            var targetId = AddTypeNode(kindName);
+            if (string.Equals(kindName, ProtodefTypeFacts.VoidKind, StringComparison.Ordinal)) return;
 
-            if (targetId is not null)
+            var target = AddTypeNode(context, kindName);
+
+            if (target is not null)
             {
-                AddRange(targetId, range);
-                AddEdge(ownerId, targetId, node, nodePath, range);
+                AddRange(context, target.Value.Id, range);
+                AddEdge(context, ownerId, target.Value, nodePath, range, switchCase);
 
-                if (packetSourceId is not null && IsNamedTypeId(targetId))
-                {
-                    if (!_namedTypePacketRefs.TryGetValue(targetId, out var refs))
-                        _namedTypePacketRefs[targetId] = refs = new HashSet<string>(StringComparer.Ordinal);
-                    refs.Add(packetSourceId);
-                }
+                if (packetSourceId is not null && target.Value.Kind == ProtocolNodeKind.NamedType)
+                    AddNamedTypeRef(context, target.Value.Id, packetSourceId);
             }
 
-            if (ProtodefTypeFacts.IsShape(kindName))
-                Increment(_shapeRefs, kindName);
+            if (depth > 0 && ProtodefTypeFacts.IsShape(kindName))
+                AddShapeOwner(context, kindName, ownerId);
         });
     }
 
-    private string? AddTypeNode(string kindName)
+    private GraphTarget? AddTypeNode(GraphBuildContext context, string kindName)
     {
         if (ProtodefTypeFacts.IsShape(kindName))
         {
             var id = ShapeId(kindName);
-            AddNode(new ProtocolGraphNode(id, kindName, "shape"));
-            return id;
+            AddNode(context, new ProtocolGraphNode(id, kindName, ProtocolNodeKind.Shape.GraphKind()));
+            return new GraphTarget(id, ProtocolNodeKind.Shape);
         }
 
         if (ProtodefTypeFacts.IsPrimitive(kindName) || _nativeTypes.Contains(kindName))
         {
             var id = NativeId(kindName);
-            AddNode(new ProtocolGraphNode(id, kindName, "nativeType"));
-            return id;
+            AddNode(context, new ProtocolGraphNode(id, kindName, ProtocolNodeKind.NativeType.GraphKind()));
+            return new GraphTarget(id, ProtocolNodeKind.NativeType);
         }
 
         var resolvedName = _knownTypeResolver.Resolve(kindName);
+        if (!MatchesTypeNamespace(context, resolvedName)) return null;
         var known = _knownTypes.Contains(resolvedName);
         var nodeId = NamedTypeId(resolvedName);
-        AddNode(new ProtocolGraphNode(nodeId, ProtodefTypeFacts.ShortTypeName(resolvedName), "namedType", Known: known));
-        return nodeId;
+        AddNode(context, new ProtocolGraphNode(nodeId, ProtocolNodeLabels.ForId(nodeId), ProtocolNodeKind.NamedType.GraphKind(), Known: known));
+        return new GraphTarget(nodeId, ProtocolNodeKind.NamedType);
     }
 
-    private void AddEdge(string from, string to, ProtodefType type, string path, string range)
+    private bool MatchesTypeNamespace(GraphBuildContext context, string typeId) =>
+        context.Namespace is null || ProtodefTypeFacts.MatchesNamespace(typeId, context.Namespace, null);
+
+    private static void AddEdge(GraphBuildContext context, string from, GraphTarget target, string path, string range, string? switchCase)
     {
-        var edgeKind = to.StartsWith("shape:", StringComparison.Ordinal) ? "containsShape" : "usesType";
-        var caseLabel = ProtodefTypeFacts.TryGetSwitchCase(path);
-        var id = $"{from}->{to}|{edgeKind}|{path}|{range}|{caseLabel}";
-        if (_edges.ContainsKey(id)) return;
-        _edges[id] = new ProtocolGraphEdge(id, from, to, edgeKind, ProtodefTypeFacts.EmptyToNull(path), range, caseLabel);
+        var edgeKind = target.Kind.EdgeKind();
+        var id = $"{from}->{target.Id}|{edgeKind}|{path}|{range}|{switchCase}";
+        if (context.Edges.ContainsKey(id)) return;
+        context.Edges[id] = new ProtocolGraphEdge(id, from, target.Id, edgeKind, ProtodefTypeFacts.EmptyToNull(path), range, switchCase);
     }
 
-    private void AddNode(ProtocolGraphNode node)
+    private static void AddNode(GraphBuildContext context, ProtocolGraphNode node)
     {
-        if (!_nodes.TryGetValue(node.Id, out var existing))
+        if (!context.Nodes.TryGetValue(node.Id, out var existing))
         {
-            _nodes[node.Id] = node;
+            context.Nodes[node.Id] = node;
             return;
         }
 
-        _nodes[node.Id] = existing with
+        context.Nodes[node.Id] = existing with
         {
             ComplexityScore = existing.ComplexityScore ?? node.ComplexityScore,
             Tier = existing.Tier ?? node.Tier,
@@ -227,11 +224,25 @@ public sealed class ProtocolGraphBuilder
         };
     }
 
-    private void AddRange(string nodeId, string range)
+    private static void AddRange(GraphBuildContext context, string nodeId, string range)
     {
-        if (!_nodeRanges.TryGetValue(nodeId, out var ranges))
-            _nodeRanges[nodeId] = ranges = new HashSet<string>(StringComparer.Ordinal);
+        if (!context.NodeRanges.TryGetValue(nodeId, out var ranges))
+            context.NodeRanges[nodeId] = ranges = new HashSet<string>(StringComparer.Ordinal);
         ranges.Add(range);
+    }
+
+    private static void AddNamedTypeRef(GraphBuildContext context, string typeId, string packetSourceId)
+    {
+        if (!context.NamedTypePacketRefs.TryGetValue(typeId, out var refs))
+            context.NamedTypePacketRefs[typeId] = refs = new HashSet<string>(StringComparer.Ordinal);
+        refs.Add(packetSourceId);
+    }
+
+    private static void AddShapeOwner(GraphBuildContext context, string kindName, string ownerId)
+    {
+        if (!context.ShapeOwners.TryGetValue(kindName, out var owners))
+            context.ShapeOwners[kindName] = owners = new HashSet<string>(StringComparer.Ordinal);
+        owners.Add(ownerId);
     }
 
     private static void Increment(Dictionary<string, int> dictionary, string key)
@@ -239,12 +250,14 @@ public sealed class ProtocolGraphBuilder
         dictionary[key] = dictionary.TryGetValue(key, out var value) ? value + 1 : 1;
     }
 
-    private static string PacketId(string packetNamespace, string packetName) => $"packet:{packetNamespace}.{packetName}";
-    private static string NamedTypeId(string typeName) => $"type:{typeName}";
-    private static string NativeId(string typeName) => $"native:{typeName}";
-    private static string ShapeId(string kindName) => $"shape:{kindName}";
-    private static bool IsNamedTypeId(string id) => id.StartsWith("type:", StringComparison.Ordinal);
-    private static string LabelFromNodeId(string id) => id.Contains(':') ? id[(id.IndexOf(':') + 1)..] : id;
-    private static int KindOrder(string kind) => kind switch { "packet" => 0, "namedType" => 1, "shape" => 2, "nativeType" => 3, _ => 9 };
-}
+    private static string PacketId(string packetNamespace, string packetName) => $"{ProtocolIdPrefixes.Packet}{packetNamespace}.{packetName}";
+    private static string NamedTypeId(string typeName) => $"{ProtocolIdPrefixes.Type}{typeName}";
+    private static string NativeId(string typeName) => $"{ProtocolIdPrefixes.Native}{typeName}";
+    private static string ShapeId(string kindName) => $"{ProtocolIdPrefixes.Shape}{kindName}";
 
+    private static int KindOrder(string kind) =>
+        kind == ProtocolNodeKind.Packet.GraphKind() ? 0 :
+        kind == ProtocolNodeKind.NamedType.GraphKind() ? 1 :
+        kind == ProtocolNodeKind.Shape.GraphKind() ? 2 :
+        kind == ProtocolNodeKind.NativeType.GraphKind() ? 3 : UnknownKindOrder;
+}

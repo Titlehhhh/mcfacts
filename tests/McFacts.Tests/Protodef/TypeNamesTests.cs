@@ -4,39 +4,33 @@ using Protodef.Primitive;
 
 namespace McFacts.Tests;
 
-/// <summary>
-/// The ProtoDef type names live in one registry (<see cref="ProtodefTypeNames"/>). Every
-/// fixed-width number must read back as the same name and map to the CLR type a consumer
-/// expects; a mismatch (the old <c>u32</c> → <c>"unit"</c> typo) is silently wrong data.
-/// </summary>
 public class TypeNamesTests
 {
     [Theory]
-    [InlineData("i8", "sbyte")]
-    [InlineData("u8", "byte")]
-    [InlineData("i16", "short")]
-    [InlineData("u16", "ushort")]
-    [InlineData("li16", "short")]
-    [InlineData("lu16", "ushort")]
-    [InlineData("i32", "int")]
-    [InlineData("u32", "uint")]
-    [InlineData("li32", "int")]
-    [InlineData("lu32", "uint")]
-    [InlineData("i64", "long")]
-    [InlineData("u64", "ulong")]
-    [InlineData("li64", "long")]
-    [InlineData("lu64", "ulong")]
-    [InlineData("f32", "float")]
-    [InlineData("lf32", "float")]
-    [InlineData("f64", "double")]
-    [InlineData("lf64", "double")]
-    public void NumberNameReadsBackAsTheSameNameAndClrType(string name, string expectedClr)
+    [InlineData("i8")]
+    [InlineData("u8")]
+    [InlineData("i16")]
+    [InlineData("u16")]
+    [InlineData("li16")]
+    [InlineData("lu16")]
+    [InlineData("i32")]
+    [InlineData("u32")]
+    [InlineData("li32")]
+    [InlineData("lu32")]
+    [InlineData("i64")]
+    [InlineData("u64")]
+    [InlineData("li64")]
+    [InlineData("lu64")]
+    [InlineData("f32")]
+    [InlineData("lf32")]
+    [InlineData("f64")]
+    [InlineData("lf64")]
+    public void NumberNameReadsBackAsTheSameName(string name)
     {
         var type = TypeFactory.Parse($"\"{name}\"");
 
         var numeric = Assert.IsType<ProtodefNumericType>(type);
         Assert.Equal(name, numeric.ProtodefName);
-        Assert.Equal(expectedClr, numeric.GetClrType());
         Assert.Equal(name, ProtodefTypeAnalyzer.GetKindName(type));
     }
 

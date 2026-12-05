@@ -3,10 +3,6 @@ using Protodef.Enumerable;
 
 namespace McFacts.Tests;
 
-/// <summary>
-/// Anonymous container fields have no name, so the child walker hands a null key to
-/// <see cref="ProtodefType.TryReplaceChild"/>. That must be a supported call, not an exception.
-/// </summary>
 public class AnonymousFieldTests
 {
     [Fact]

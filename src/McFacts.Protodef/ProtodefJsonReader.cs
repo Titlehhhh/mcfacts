@@ -7,76 +7,108 @@ using Protodef.Primitive;
 
 namespace Protodef;
 
-/// <summary>
-/// Reads the ProtoDef type tree out of <c>protocol.json</c> with plain <see cref="JsonDocument"/>
-/// access. No <c>JsonSerializer.Deserialize</c>, no converters that build metadata at run time:
-/// dispatch is a <c>switch</c> over the forms declared in <see cref="ProtodefTypeNames"/>.
-/// </summary>
-/// <remarks>
-/// The shape produced here is the same one the old reflection converter produced, including the
-/// <see cref="ProtodefType.OnDeserialized"/> call on every node that is built from an array form.
-/// An unknown type name is an error: guessing a construct from the payload shape turns a new
-/// ProtoDef feature into a plausible but wrong node that only surfaces much later.
-/// </remarks>
 internal static class ProtodefJsonReader
 {
-    public static ProtodefType ReadType(JsonElement element, string? source = null)
+    public static ProtodefType ReadType(JsonElement element, string? source = null, string? path = null)
     {
         switch (element.ValueKind)
         {
             case JsonValueKind.String:
-                return ReadNamed(element.GetString()!);
+                return ReadNamed(element.GetString()!, source, path);
             case JsonValueKind.Array:
-                return ReadForm(element, source);
+                return ReadForm(element, source, path);
             default:
                 throw new JsonException(
-                    $"Expected a ProtoDef type but found {element.ValueKind} in '{Describe(source)}'.");
+                    $"Expected a ProtoDef type but found {element.ValueKind} in '{Describe(source, path)}'.");
         }
     }
 
-    private static ProtodefType ReadForm(JsonElement array, string? source)
+    private static ProtodefType ReadForm(JsonElement array, string? source, string? path)
     {
         using var items = array.EnumerateArray();
         if (!items.MoveNext())
-            throw new JsonException($"A ProtoDef type array must contain a type name in '{Describe(source)}'.");
+            throw new JsonException(
+                $"A ProtoDef type array must contain a type name in '{Describe(source, path)}'.");
 
         var name = items.Current.ValueKind == JsonValueKind.String
             ? items.Current.GetString()!
             : throw new JsonException(
-                $"A ProtoDef type array must start with a type name string in '{Describe(source)}'.");
+                $"A ProtoDef type array must start with a type name string in '{Describe(source, path)}'.");
 
         if (!items.MoveNext())
-            throw new JsonException($"ProtoDef type '{name}' has no payload in '{Describe(source)}'.");
+            throw new JsonException(
+                $"ProtoDef type '{name}' has no payload in '{Describe(source, path)}'.");
 
         var payload = items.Current;
 
-        if (!ProtodefTypeNames.TryGet(name, out var info))
-            throw UnknownType(name, source);
+        if (items.MoveNext())
+            throw new JsonException(
+                $"ProtoDef type '{name}' has too many elements in '{Describe(source, path)}'.");
 
-        var result = info.Form switch
+        if (!ProtodefTypeNames.TryGet(name, out var info))
+            throw UnknownType(name, source, path);
+
+        ProtodefType? result = null;
+        switch (info.Form)
         {
-            ProtodefForm.Container => (ProtodefType)new ProtodefContainer(ReadContainerFields(payload, source)),
-            ProtodefForm.BitField => new ProtodefBitField(ReadBitFieldNodes(payload)),
-            ProtodefForm.BitFlags => ReadBitFlags(payload),
-            ProtodefForm.Buffer => ReadBuffer(payload, source),
-            ProtodefForm.Mapper => ReadMapper(payload, source),
-            ProtodefForm.Array => ReadArray(payload, source),
-            ProtodefForm.Option => new ProtodefOption(ReadType(payload, source)),
-            ProtodefForm.PrefixedString => new ProtodefPrefixedString(ReadRequiredType(payload, "countType", source)),
-            ProtodefForm.Switch => ReadSwitch(payload, source),
-            ProtodefForm.TopBitSetTerminatedArray => ReadTopBitSetTerminatedArray(payload, source),
-            ProtodefForm.RegistryEntryHolder => ReadRegistryEntryHolder(payload, source),
-            ProtodefForm.RegistryEntryHolderSet => ReadRegistryEntryHolderSet(payload, source),
-            ProtodefForm.Loop => ReadLoop(name, payload, source),
-            ProtodefForm.CustomSwitch => ReadCustomSwitch(name, payload, source),
-            _ => throw UnknownType(name, source)
-        };
+            case ProtodefForm.Container:
+                result = new ProtodefContainer(ReadContainerFields(payload, source, path));
+                break;
+            case ProtodefForm.BitField:
+                result = new ProtodefBitField(ReadBitFieldNodes(payload, source, path));
+                break;
+            case ProtodefForm.BitFlags:
+                result = ReadBitFlags(payload, source, path);
+                break;
+            case ProtodefForm.Buffer:
+                result = ReadBuffer(payload, source, path);
+                break;
+            case ProtodefForm.Mapper:
+                result = ReadMapper(payload, source, path);
+                break;
+            case ProtodefForm.Array:
+                result = ReadArray(payload, source, path);
+                break;
+            case ProtodefForm.Option:
+                result = new ProtodefOption(ReadType(payload, source, path));
+                break;
+            case ProtodefForm.PrefixedString:
+                result = new ProtodefPrefixedString(
+                    ReadRequiredType(payload, ProtodefJsonKeys.CountType, "pstring", source, path));
+                break;
+            case ProtodefForm.Switch:
+                result = ReadSwitch(payload, source, path);
+                break;
+            case ProtodefForm.TopBitSetTerminatedArray:
+                result = ReadTopBitSetTerminatedArray(payload, source, path);
+                break;
+            case ProtodefForm.RegistryEntryHolder:
+                result = ReadRegistryEntryHolder(payload, source, path);
+                break;
+            case ProtodefForm.RegistryEntryHolderSet:
+                result = ReadRegistryEntryHolderSet(payload, source, path);
+                break;
+            case ProtodefForm.Loop:
+                result = ReadLoop(name, payload, source, path);
+                break;
+            case ProtodefForm.CustomSwitch:
+                result = ReadCustomSwitch(name, payload, source, path);
+                break;
+            case ProtodefForm.Primitive:
+            case ProtodefForm.Number:
+                throw new JsonException(
+                    $"Type '{name}' is not a parameterized construct in '{Describe(source, path)}'.");
+        }
+
+        if (result is null)
+            throw new JsonException(
+                $"Unsupported ProtoDef form '{info.Form}' for type '{name}' in '{Describe(source, path)}'.");
 
         result.OnDeserialized();
         return result;
     }
 
-    private static ProtodefType ReadNamed(string name)
+    private static ProtodefType ReadNamed(string name, string? source, string? path)
     {
         if (!ProtodefTypeNames.TryGet(name, out var info))
             return new ProtodefCustomType(name);
@@ -85,422 +117,629 @@ internal static class ProtodefJsonReader
         {
             ProtodefForm.Number => info.CreateNumber(),
             ProtodefForm.Primitive => info.Create!(),
-            _ => new ProtodefCustomType(name)
+            _ => throw new JsonException(
+                $"Construct '{name}' requires a payload, but a string was given in '{Describe(source, path)}'.")
         };
     }
 
-    private static List<ProtodefContainerField> ReadContainerFields(JsonElement payload, string? source)
+    private static List<ProtodefContainerField> ReadContainerFields(
+        JsonElement payload,
+        string? source,
+        string? path)
     {
         if (payload.ValueKind != JsonValueKind.Array)
-            throw new JsonException($"A container payload must be an array of fields in '{Describe(source)}'.");
+            throw new JsonException(
+                $"A container payload must be an array of fields in '{Describe(source, path)}'.");
 
         var fields = new List<ProtodefContainerField>();
+        var index = 0;
         foreach (var element in payload.EnumerateArray())
-            fields.Add(ReadContainerField(element, source));
+        {
+            fields.Add(ReadContainerField(element, source, Index(Member(path, ProtodefJsonKeys.Fields), index), index));
+            index++;
+        }
 
         return fields;
     }
 
-    private static ProtodefContainerField ReadContainerField(JsonElement element, string? source)
+    private static ProtodefContainerField ReadContainerField(
+        JsonElement element,
+        string? source,
+        string? path,
+        int? position = null)
     {
         if (element.ValueKind != JsonValueKind.Object)
-            throw new JsonException($"A container field must be an object in '{Describe(source)}'.");
+            throw new JsonException($"A container field must be an object in '{Describe(source, path)}'.");
 
         bool? anon = null;
         string? name = null;
         ProtodefType? type = null;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
 
         foreach (var property in element.EnumerateObject())
         {
+            EnsureUnique(seen, property.Name, "a container field", source, path);
             switch (property.Name)
             {
-                case "anon":
+                case ProtodefJsonKeys.WireIndex:
+                    var wireIndex = property.Value.GetInt32();
+                    if (position is { } expected && wireIndex != expected)
+                        throw new JsonException(
+                            $"Container field 'wireIndex' is {wireIndex} but appears at position {expected} in '{Describe(source, path)}'.");
+                    break;
+                case ProtodefJsonKeys.Anon:
                     anon = property.Value.GetBoolean();
                     break;
-                case "name":
+                case ProtodefJsonKeys.Name:
                     name = property.Value.ValueKind == JsonValueKind.Null ? null : property.Value.GetString();
                     break;
-                case "type":
-                    type = ReadType(property.Value, source);
+                case ProtodefJsonKeys.Type:
+                    type = ReadType(property.Value, source, Member(path, ProtodefJsonKeys.Type));
                     break;
-                // "wireIndex" is derived from field order (ProtodefContainer.ReindexFields), not read.
+                default:
+                    throw UnknownKey(property.Name, "a container field", source, path);
             }
         }
 
         if (type is null)
-            throw new JsonException($"A container field has no 'type' in '{Describe(source)}'.");
+            throw new JsonException($"A container field has no 'type' in '{Describe(source, path)}'.");
 
         return new ProtodefContainerField(anon, name, type);
     }
 
-    private static List<ProtodefBitFieldNode> ReadBitFieldNodes(JsonElement payload)
+    private static List<ProtodefBitFieldNode> ReadBitFieldNodes(
+        JsonElement payload,
+        string? source,
+        string? path)
     {
         if (payload.ValueKind != JsonValueKind.Array)
-            throw new JsonException("A bitfield payload must be an array of nodes.");
+            throw new JsonException($"A bitfield payload must be an array of nodes in '{Describe(source, path)}'.");
 
         var nodes = new List<ProtodefBitFieldNode>();
+        var index = 0;
         foreach (var element in payload.EnumerateArray())
         {
-            if (element.ValueKind != JsonValueKind.Object)
-                throw new JsonException("A bitfield node must be an object.");
-
-            var node = new ProtodefBitFieldNode();
-            foreach (var property in element.EnumerateObject())
-            {
-                switch (property.Name)
-                {
-                    case "name":
-                        node.Name = property.Value.GetString()!;
-                        break;
-                    case "size":
-                        node.Size = property.Value.GetInt32();
-                        break;
-                    case "signed":
-                        node.Signed = property.Value.GetBoolean();
-                        break;
-                }
-            }
-
-            nodes.Add(node);
+            nodes.Add(ReadBitFieldNode(element, source, Index(path, index)));
+            index++;
         }
 
         return nodes;
     }
 
-    private static ProtodefBitFlags ReadBitFlags(JsonElement payload)
+    private static ProtodefBitFieldNode ReadBitFieldNode(
+        JsonElement element,
+        string? source,
+        string? nodePath)
+    {
+        if (element.ValueKind != JsonValueKind.Object)
+            throw new JsonException($"A bitfield node must be an object in '{Describe(source, nodePath)}'.");
+
+        var node = new ProtodefBitFieldNode();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var hasName = false;
+        var hasSize = false;
+
+        foreach (var property in element.EnumerateObject())
+        {
+            EnsureUnique(seen, property.Name, "a bitfield node", source, nodePath);
+            switch (property.Name)
+            {
+                case ProtodefJsonKeys.Name:
+                    node.Name = property.Value.GetString()!;
+                    hasName = true;
+                    break;
+                case ProtodefJsonKeys.Size:
+                    node.Size = property.Value.GetInt32();
+                    hasSize = true;
+                    break;
+                case ProtodefJsonKeys.Signed:
+                    node.Signed = property.Value.GetBoolean();
+                    break;
+                default:
+                    throw UnknownKey(property.Name, "a bitfield node", source, nodePath);
+            }
+        }
+
+        if (!hasName)
+            throw new JsonException(
+                $"A bitfield node has no required 'name' in '{Describe(source, nodePath)}'.");
+        if (!hasSize)
+            throw new JsonException(
+                $"A bitfield node has no required 'size' in '{Describe(source, nodePath)}'.");
+
+        return node;
+    }
+
+    private static ProtodefBitFlags ReadBitFlags(JsonElement payload, string? source, string? path)
     {
         if (payload.ValueKind != JsonValueKind.Object)
-            throw new JsonException("A bitflags payload must be an object.");
+            throw new JsonException($"A bitflags payload must be an object in '{Describe(source, path)}'.");
 
         string? type = null;
         object[]? flags = null;
         var big = false;
         var shift = 0;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
 
         foreach (var property in payload.EnumerateObject())
         {
+            EnsureUnique(seen, property.Name, "bitflags", source, path);
             switch (property.Name)
             {
-                case "type":
+                case ProtodefJsonKeys.Type:
                     type = property.Value.GetString();
                     break;
-                case "flags":
-                    if (property.Value.ValueKind != JsonValueKind.Array)
-                        throw new JsonException("Bitflags 'flags' must be an array.");
-                    var list = new List<object>();
-                    foreach (var flag in property.Value.EnumerateArray())
-                    {
-                        if (flag.ValueKind != JsonValueKind.String)
-                            throw new JsonException("A bitflags flag must be a string.");
-                        list.Add(flag.GetString()!);
-                    }
-
-                    flags = list.ToArray();
+                case ProtodefJsonKeys.Flags:
+                    flags = ReadFlags(property.Value, source, path);
                     break;
-                case "big":
+                case ProtodefJsonKeys.Big:
                     big = property.Value.GetBoolean();
                     break;
-                case "shift":
+                case ProtodefJsonKeys.Shift:
                     shift = property.Value.GetInt32();
                     break;
+                default:
+                    throw UnknownKey(property.Name, "bitflags", source, path);
             }
         }
 
         if (type is null)
-            throw new JsonException("Missing required 'type' in bitflags.");
+            throw new JsonException($"Bitflags has no required 'type' in '{Describe(source, path)}'.");
         if (flags is null)
-            throw new JsonException("Missing required 'flags' in bitflags.");
+            throw new JsonException($"Bitflags has no required 'flags' in '{Describe(source, path)}'.");
 
         return new ProtodefBitFlags(type, flags, big, shift);
     }
 
-    private static ProtodefBuffer ReadBuffer(JsonElement payload, string? source)
+    private static object[] ReadFlags(JsonElement payload, string? source, string? path)
+    {
+        if (payload.ValueKind != JsonValueKind.Array)
+            throw new JsonException($"Bitflags 'flags' must be an array in '{Describe(source, path)}'.");
+
+        var list = new List<object>();
+        foreach (var flag in payload.EnumerateArray())
+        {
+            if (flag.ValueKind != JsonValueKind.String)
+                throw new JsonException(
+                    $"A bitflags flag must be a string in '{Describe(source, path)}'.");
+            list.Add(flag.GetString()!);
+        }
+
+        return list.ToArray();
+    }
+
+    private static ProtodefBuffer ReadBuffer(JsonElement payload, string? source, string? path)
     {
         if (payload.ValueKind != JsonValueKind.Object)
-            throw new JsonException($"A buffer payload must be an object in '{Describe(source)}'.");
+            throw new JsonException($"A buffer payload must be an object in '{Describe(source, path)}'.");
 
         var buffer = new ProtodefBuffer();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+
         foreach (var property in payload.EnumerateObject())
         {
+            EnsureUnique(seen, property.Name, "a buffer", source, path);
             switch (property.Name)
             {
-                case "countType":
+                case ProtodefJsonKeys.CountType:
                     buffer.CountType = property.Value.ValueKind == JsonValueKind.Null
                         ? null
-                        : ReadType(property.Value, source);
+                        : ReadType(property.Value, source, Member(path, ProtodefJsonKeys.CountType));
                     break;
-                case "count":
-                    buffer.Count = ReadCount(property.Value);
+                case ProtodefJsonKeys.Count:
+                    buffer.Count = ReadCount(property.Value, source, Member(path, ProtodefJsonKeys.Count));
                     break;
-                case "rest":
+                case ProtodefJsonKeys.Rest:
                     buffer.Rest = property.Value.ValueKind == JsonValueKind.Null
                         ? null
                         : property.Value.GetBoolean();
                     break;
+                default:
+                    throw UnknownKey(property.Name, "a buffer", source, path);
             }
         }
+
+        if (buffer.CountType is null && buffer.Count is null && buffer.Rest is null)
+            throw new JsonException(
+                $"A buffer must specify at least one of 'countType', 'count' or 'rest' in '{Describe(source, path)}'.");
 
         return buffer;
     }
 
-    private static ProtodefArray ReadArray(JsonElement payload, string? source)
+    private static ProtodefArray ReadArray(JsonElement payload, string? source, string? path)
     {
         if (payload.ValueKind != JsonValueKind.Object)
-            throw new JsonException($"An array payload must be an object in '{Describe(source)}'.");
+            throw new JsonException($"An array payload must be an object in '{Describe(source, path)}'.");
 
         ProtodefType? type = null;
         ProtodefType? countType = null;
         object? count = null;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
 
         foreach (var property in payload.EnumerateObject())
         {
+            EnsureUnique(seen, property.Name, "an array", source, path);
             switch (property.Name)
             {
-                case "type":
-                    type = ReadType(property.Value, source);
+                case ProtodefJsonKeys.Type:
+                    type = ReadType(property.Value, source, Member(path, ProtodefJsonKeys.Type));
                     break;
-                case "countType":
+                case ProtodefJsonKeys.CountType:
                     countType = property.Value.ValueKind == JsonValueKind.Null
                         ? null
-                        : ReadType(property.Value, source);
+                        : ReadType(property.Value, source, Member(path, ProtodefJsonKeys.CountType));
                     break;
-                case "count":
-                    count = ReadCount(property.Value);
+                case ProtodefJsonKeys.Count:
+                    count = ReadCount(property.Value, source, Member(path, ProtodefJsonKeys.Count));
                     break;
+                default:
+                    throw UnknownKey(property.Name, "an array", source, path);
             }
         }
 
         if (type is null)
-            throw new JsonException($"An array has no 'type' in '{Describe(source)}'.");
+            throw new JsonException($"An array has no required 'type' in '{Describe(source, path)}'.");
 
         return new ProtodefArray { Type = type, CountType = countType, Count = count };
     }
 
-    private static ProtodefMapper ReadMapper(JsonElement payload, string? source)
+    private static ProtodefMapper ReadMapper(JsonElement payload, string? source, string? path)
     {
         if (payload.ValueKind != JsonValueKind.Object)
-            throw new JsonException($"A mapper payload must be an object in '{Describe(source)}'.");
+            throw new JsonException($"A mapper payload must be an object in '{Describe(source, path)}'.");
 
         ProtodefType? type = null;
         var mappings = new Dictionary<string, string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
 
         foreach (var property in payload.EnumerateObject())
         {
+            EnsureUnique(seen, property.Name, "a mapper", source, path);
             switch (property.Name)
             {
-                case "type":
-                    type = ReadType(property.Value, source);
+                case ProtodefJsonKeys.Type:
+                    type = ReadType(property.Value, source, Member(path, ProtodefJsonKeys.Type));
                     break;
-                case "mappings":
-                    if (property.Value.ValueKind != JsonValueKind.Object)
-                        throw new JsonException($"Mapper 'mappings' must be an object in '{Describe(source)}'.");
-                    foreach (var mapping in property.Value.EnumerateObject())
-                        mappings[mapping.Name] = mapping.Value.GetString()!;
+                case ProtodefJsonKeys.Mappings:
+                    mappings = ReadMappings(property.Value, source, path);
                     break;
+                default:
+                    throw UnknownKey(property.Name, "a mapper", source, path);
             }
         }
 
         if (type is null)
-            throw new JsonException($"A mapper has no 'type' in '{Describe(source)}'.");
+            throw new JsonException($"A mapper has no required 'type' in '{Describe(source, path)}'.");
 
         return new ProtodefMapper(type, mappings);
     }
 
-    private static ProtodefSwitch ReadSwitch(JsonElement payload, string? source)
+    private static Dictionary<string, string> ReadMappings(
+        JsonElement payload,
+        string? source,
+        string? path)
     {
         if (payload.ValueKind != JsonValueKind.Object)
-            throw new JsonException($"A switch payload must be an object in '{Describe(source)}'.");
+            throw new JsonException(
+                $"Mapper 'mappings' must be an object in '{Describe(source, path)}'.");
+
+        var mappings = new Dictionary<string, string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var mapping in payload.EnumerateObject())
+        {
+            if (!seen.Add(mapping.Name))
+                throw new JsonException(
+                    $"Duplicate mapper key '{mapping.Name}' in '{Describe(source, Member(path, ProtodefJsonKeys.Mappings))}'.");
+            mappings[mapping.Name] = mapping.Value.GetString()!;
+        }
+
+        return mappings;
+    }
+
+    private static ProtodefSwitch ReadSwitch(JsonElement payload, string? source, string? path)
+    {
+        if (payload.ValueKind != JsonValueKind.Object)
+            throw new JsonException($"A switch payload must be an object in '{Describe(source, path)}'.");
 
         string? compareTo = null;
         string? compareToValue = null;
         Dictionary<string, ProtodefType>? fields = null;
         ProtodefType? @default = null;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
 
         foreach (var property in payload.EnumerateObject())
         {
+            EnsureUnique(seen, property.Name, "a switch", source, path);
             switch (property.Name)
             {
-                case "compareTo":
+                case ProtodefJsonKeys.CompareTo:
                     compareTo = property.Value.GetString();
                     break;
-                case "compareToValue":
+                case ProtodefJsonKeys.CompareToValue:
                     compareToValue = property.Value.ValueKind == JsonValueKind.Null
                         ? null
                         : property.Value.GetString();
                     break;
-                case "fields":
-                    if (property.Value.ValueKind != JsonValueKind.Object)
-                        throw new JsonException($"Switch 'fields' must be an object in '{Describe(source)}'.");
-                    fields = new Dictionary<string, ProtodefType>();
-                    foreach (var field in property.Value.EnumerateObject())
-                        fields[field.Name] = ReadType(field.Value, source);
+                case ProtodefJsonKeys.Fields:
+                    fields = ReadSwitchFields(property.Value, source, path);
                     break;
-                case "default":
+                case ProtodefJsonKeys.Default:
                     @default = property.Value.ValueKind == JsonValueKind.Null
                         ? null
-                        : ReadType(property.Value, source);
+                        : ReadType(property.Value, source, Member(path, ProtodefJsonKeys.Default));
                     break;
+                default:
+                    throw UnknownKey(property.Name, "a switch", source, path);
             }
         }
 
+        if (compareTo is null)
+            throw new JsonException($"A switch has no required 'compareTo' in '{Describe(source, path)}'.");
+
         return new ProtodefSwitch
         {
-            CompareTo = compareTo!,
+            CompareTo = compareTo,
             CompareToValue = compareToValue,
             Fields = fields,
             Default = @default
         };
     }
 
-    private static ProtodefTopBitSetTerminatedArray ReadTopBitSetTerminatedArray(
+    private static Dictionary<string, ProtodefType> ReadSwitchFields(
         JsonElement payload,
-        string? source)
+        string? source,
+        string? path)
     {
         if (payload.ValueKind != JsonValueKind.Object)
             throw new JsonException(
-                $"A topBitSetTerminatedArray payload must be an object in '{Describe(source)}'.");
+                $"Switch 'fields' must be an object in '{Describe(source, path)}'.");
+
+        var fields = new Dictionary<string, ProtodefType>();
+        foreach (var field in payload.EnumerateObject())
+        {
+            if (fields.ContainsKey(field.Name))
+                throw new JsonException(
+                    $"Duplicate switch field '{field.Name}' in '{Describe(source, Member(path, ProtodefJsonKeys.Fields))}'.");
+            fields[field.Name] = ReadType(
+                field.Value,
+                source,
+                Member(Member(path, ProtodefJsonKeys.Fields), field.Name));
+        }
+
+        return fields;
+    }
+
+    private static ProtodefTopBitSetTerminatedArray ReadTopBitSetTerminatedArray(
+        JsonElement payload,
+        string? source,
+        string? path)
+    {
+        if (payload.ValueKind != JsonValueKind.Object)
+            throw new JsonException(
+                $"A topBitSetTerminatedArray payload must be an object in '{Describe(source, path)}'.");
 
         return new ProtodefTopBitSetTerminatedArray
         {
-            Type = ReadRequiredType(payload, "type", source)
+            Type = ReadRequiredType(payload, ProtodefJsonKeys.Type, "topBitSetTerminatedArray", source, path)
         };
     }
 
-    private static ProtodefRegistryEntryHolder ReadRegistryEntryHolder(JsonElement payload, string? source)
+    private static ProtodefRegistryEntryHolder ReadRegistryEntryHolder(
+        JsonElement payload,
+        string? source,
+        string? path)
     {
         if (payload.ValueKind != JsonValueKind.Object)
-            throw new JsonException($"A registryEntryHolder payload must be an object in '{Describe(source)}'.");
+            throw new JsonException(
+                $"A registryEntryHolder payload must be an object in '{Describe(source, path)}'.");
 
         string? baseName = null;
         ProtodefContainerField? otherwise = null;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
 
         foreach (var property in payload.EnumerateObject())
         {
+            EnsureUnique(seen, property.Name, "a registryEntryHolder", source, path);
             switch (property.Name)
             {
-                case "baseName":
+                case ProtodefJsonKeys.BaseName:
                     baseName = property.Value.GetString();
                     break;
-                case "otherwise":
-                    otherwise = ReadContainerField(property.Value, source);
+                case ProtodefJsonKeys.Otherwise:
+                    otherwise = ReadContainerField(
+                        property.Value,
+                        source,
+                        Member(path, ProtodefJsonKeys.Otherwise));
                     break;
+                default:
+                    throw UnknownKey(property.Name, "a registryEntryHolder", source, path);
             }
         }
 
+        if (baseName is null)
+            throw new JsonException(
+                $"A registryEntryHolder has no required 'baseName' in '{Describe(source, path)}'.");
         if (otherwise is null)
-            throw new JsonException($"A registryEntryHolder has no 'otherwise' in '{Describe(source)}'.");
+            throw new JsonException(
+                $"A registryEntryHolder has no required 'otherwise' in '{Describe(source, path)}'.");
 
-        return new ProtodefRegistryEntryHolder { BaseName = baseName!, Otherwise = otherwise };
+        return new ProtodefRegistryEntryHolder { BaseName = baseName, Otherwise = otherwise };
     }
 
     private static ProtodefRegistryEntryHolderSet ReadRegistryEntryHolderSet(
         JsonElement payload,
-        string? source)
+        string? source,
+        string? path)
     {
         if (payload.ValueKind != JsonValueKind.Object)
             throw new JsonException(
-                $"A registryEntryHolderSet payload must be an object in '{Describe(source)}'.");
+                $"A registryEntryHolderSet payload must be an object in '{Describe(source, path)}'.");
 
         ProtodefContainerField? @base = null;
         ProtodefContainerField? otherwise = null;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
 
         foreach (var property in payload.EnumerateObject())
         {
+            EnsureUnique(seen, property.Name, "a registryEntryHolderSet", source, path);
             switch (property.Name)
             {
-                case "base":
-                    @base = ReadContainerField(property.Value, source);
+                case ProtodefJsonKeys.Base:
+                    @base = ReadContainerField(property.Value, source, Member(path, ProtodefJsonKeys.Base));
                     break;
-                case "otherwise":
-                    otherwise = ReadContainerField(property.Value, source);
+                case ProtodefJsonKeys.Otherwise:
+                    otherwise = ReadContainerField(property.Value, source, Member(path, ProtodefJsonKeys.Otherwise));
                     break;
+                default:
+                    throw UnknownKey(property.Name, "a registryEntryHolderSet", source, path);
             }
         }
 
         if (@base is null || otherwise is null)
             throw new JsonException(
-                $"A registryEntryHolderSet needs 'base' and 'otherwise' in '{Describe(source)}'.");
+                $"A registryEntryHolderSet needs 'base' and 'otherwise' in '{Describe(source, path)}'.");
 
         return new ProtodefRegistryEntryHolderSet { Base = @base, Otherwise = otherwise };
     }
 
-    /// <summary>Reads <c>[loopName, {"endVal": …, "type": …}]</c>.</summary>
-    private static ProtodefLoop ReadLoop(string name, JsonElement payload, string? source)
+    private static ProtodefLoop ReadLoop(string name, JsonElement payload, string? source, string? path)
     {
         if (payload.ValueKind != JsonValueKind.Object)
-            throw new JsonException($"A loop payload must be an object in '{Describe(source)}'.");
+            throw new JsonException($"A loop payload must be an object in '{Describe(source, path)}'.");
 
         uint? endValue = null;
         ProtodefType? loopType = null;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
 
         foreach (var property in payload.EnumerateObject())
         {
+            EnsureUnique(seen, property.Name, "a loop", source, path);
             switch (property.Name)
             {
-                case "endVal":
+                case ProtodefJsonKeys.EndVal:
                     endValue = property.Value.GetUInt32();
                     break;
-                case "type":
-                    loopType = ReadType(property.Value, source);
+                case ProtodefJsonKeys.Type:
+                    loopType = ReadType(property.Value, source, Member(path, ProtodefJsonKeys.Type));
                     break;
+                default:
+                    throw UnknownKey(property.Name, "a loop", source, path);
             }
         }
 
         if (endValue is null)
-            throw new JsonException($"Loop type '{name}' has no 'endVal' in '{Describe(source)}'.");
+            throw new JsonException($"Loop type '{name}' has no required 'endVal' in '{Describe(source, path)}'.");
         if (loopType is null)
-            throw new JsonException($"Loop type '{name}' has no 'type' in '{Describe(source)}'.");
+            throw new JsonException($"Loop type '{name}' has no required 'type' in '{Describe(source, path)}'.");
 
         return new ProtodefLoop { LoopName = name, EndValue = endValue.Value, Type = loopType };
     }
 
-    /// <summary>Reads <c>[typeName, {"compareTo": …}]</c>, the parameterized switch instance.</summary>
-    private static ProtodefCustomSwitch ReadCustomSwitch(string name, JsonElement payload, string? source)
+    private static ProtodefCustomSwitch ReadCustomSwitch(
+        string name,
+        JsonElement payload,
+        string? source,
+        string? path)
     {
         if (payload.ValueKind != JsonValueKind.Object)
-            throw new JsonException($"A '{name}' payload must be an object in '{Describe(source)}'.");
+            throw new JsonException($"A '{name}' payload must be an object in '{Describe(source, path)}'.");
 
         string? compareTo = null;
         var propertyCount = 0;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var property in payload.EnumerateObject())
         {
+            EnsureUnique(seen, property.Name, $"a '{name}'", source, path);
             propertyCount++;
-            if (property.Name == "compareTo")
+            if (property.Name == ProtodefJsonKeys.CompareTo)
                 compareTo = property.Value.GetString();
         }
 
         if (propertyCount != 1 || compareTo is null)
             throw new JsonException(
-                $"'{name}' must be an object with a single 'compareTo' string in '{Describe(source)}'.");
+                $"'{name}' must be an object with a single 'compareTo' string in '{Describe(source, path)}'.");
 
         return new ProtodefCustomSwitch { Owner = name, CompareTo = compareTo };
     }
 
-    private static JsonException UnknownType(string name, string? source) =>
-        new($"Unknown ProtoDef type '{name}' in '{Describe(source)}'. Add it to ProtodefJsonReader if it is a real construct.");
+    private static JsonException UnknownType(string name, string? source, string? path) =>
+        new($"Unknown ProtoDef type '{name}' in '{Describe(source, path)}'. Add it to ProtodefTypeNames if it is a real construct.");
 
-    private static string Describe(string? source) => source ?? "<inline>";
+    private static JsonException UnknownKey(string key, string construct, string? source, string? path) =>
+        new($"Unknown key '{key}' in {construct} in '{Describe(source, path)}'.");
 
-    private static object? ReadCount(JsonElement element) =>
+    private static void EnsureUnique(
+        HashSet<string> seen,
+        string key,
+        string construct,
+        string? source,
+        string? path)
+    {
+        if (!seen.Add(key))
+            throw new JsonException($"Duplicate key '{key}' in {construct} in '{Describe(source, path)}'.");
+    }
+
+    private static string Describe(string? source, string? path)
+    {
+        if (string.IsNullOrEmpty(path))
+            return source ?? "<inline>";
+        return source is null ? path : $"{source}: {path}";
+    }
+
+    private static string Member(string? path, string member) =>
+        string.IsNullOrEmpty(path) ? member : $"{path}.{member}";
+
+    private static string Index(string? path, int index) =>
+        string.IsNullOrEmpty(path) ? $"[{index}]" : $"{path}[{index}]";
+
+    private static object? ReadCount(JsonElement element, string? source, string? path) =>
         element.ValueKind switch
         {
             JsonValueKind.Number => element.GetInt32(),
             JsonValueKind.String => element.GetString(),
             JsonValueKind.Null => null,
-            _ => throw new JsonException($"Unsupported count token {element.ValueKind}.")
+            _ => throw new JsonException(
+                $"Unsupported count token {element.ValueKind} in '{Describe(source, path)}'.")
         };
 
-    private static ProtodefType ReadRequiredType(JsonElement payload, string propertyName, string? source)
+    private static ProtodefType ReadRequiredType(
+        JsonElement payload,
+        string propertyName,
+        string construct,
+        string? source,
+        string? path)
     {
-        if (payload.ValueKind == JsonValueKind.Object)
+        var found = payload.ValueKind == JsonValueKind.Object
+            ? ReadOnlyProperty(payload, propertyName, construct, source, path)
+            : null;
+
+        if (found is not null)
+            return found;
+
+        throw new JsonException(
+            $"A {construct} has no required '{propertyName}' in '{Describe(source, path)}'.");
+    }
+
+    private static ProtodefType? ReadOnlyProperty(
+        JsonElement payload,
+        string propertyName,
+        string construct,
+        string? source,
+        string? path)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        ProtodefType? found = null;
+        foreach (var property in payload.EnumerateObject())
         {
-            foreach (var property in payload.EnumerateObject())
-            {
-                if (property.Name == propertyName)
-                    return ReadType(property.Value, source);
-            }
+            EnsureUnique(seen, property.Name, construct, source, path);
+            if (property.Name != propertyName)
+                throw UnknownKey(property.Name, construct, source, path);
+            if (property.Value.ValueKind == JsonValueKind.Null)
+                throw new JsonException(
+                    $"Required '{propertyName}' is null in '{Describe(source, path)}'.");
+            found = ReadType(property.Value, source, Member(path, propertyName));
         }
 
-        throw new JsonException($"Missing required '{propertyName}' in '{Describe(source)}'.");
+        return found;
     }
 }

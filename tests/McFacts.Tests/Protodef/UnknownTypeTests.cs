@@ -4,10 +4,6 @@ using Protodef.Enumerable;
 
 namespace McFacts.Tests;
 
-/// <summary>
-/// An unknown ProtoDef type name must fail loudly. Guessing a construct from the payload shape
-/// produces a plausible but wrong tree that only shows up much later in somebody else's schema.
-/// </summary>
 public class UnknownTypeTests
 {
     private static JsonException DeserializeFails(string typeJson)

@@ -3,11 +3,6 @@ using Protodef.Enumerable;
 
 namespace McFacts.Tests;
 
-/// <summary>
-/// <see cref="ProtodefType.TryReplaceChild"/> has to replace the instance it was given, not the
-/// first child that happens to look the same: the identity check is what keeps <c>Parent</c>
-/// pointers and shared nodes intact.
-/// </summary>
 public class ReplaceChildTests
 {
     private static ProtodefType StructurallyEqualContainer()
@@ -60,6 +55,51 @@ public class ReplaceChildTests
 
         Assert.Same(first, sw.Fields["one"]);
         Assert.Same(replacement, sw.Fields["two"]);
+    }
+
+    [Fact]
+    public void ContainerDoesNotReplaceByKeyWhenTheOldChildIsNotAChild()
+    {
+        var child = StructurallyEqualContainer();
+        var parent = TypeFactory.Container(("a", child));
+        var foreign = StructurallyEqualContainer();
+        var replacement = TypeFactory.Parse("""["container", []]""");
+
+        Assert.False(parent.TryReplaceChild("a", foreign, replacement));
+        Assert.Same(child, parent.Fields[0].Type);
+    }
+
+    [Fact]
+    public void SwitchDoesNotReplaceByKeyWhenTheOldChildIsNotAChild()
+    {
+        var field = StructurallyEqualContainer();
+        var @default = StructurallyEqualContainer();
+        var sw = (ProtodefSwitch)TypeFactory.Parse(
+            """["switch", {"compareTo": "x", "fields": {"a": "varint"}, "default": "u8"}]""");
+        sw.Fields!["a"] = field;
+        sw.Default = @default;
+        var foreign = StructurallyEqualContainer();
+        var replacement = TypeFactory.Parse("""["container", []]""");
+
+        Assert.False(sw.TryReplaceChild("default", foreign, replacement));
+        Assert.False(sw.TryReplaceChild("a", foreign, replacement));
+        Assert.Same(field, sw.Fields["a"]);
+        Assert.Same(@default, sw.Default);
+    }
+
+    [Fact]
+    public void ReplacementAdoptsTheNewChildAndDetachesTheOldOne()
+    {
+        var child = StructurallyEqualContainer();
+        var parent = TypeFactory.Container(("a", child));
+        var replacement = TypeFactory.Parse("""["container", []]""");
+
+        Assert.True(parent.TryReplaceChild("a", child, replacement));
+
+        Assert.Same(parent, replacement.Parent);
+        Assert.Equal("a", replacement.ParentName);
+        Assert.Null(child.Parent);
+        Assert.Null(child.ParentName);
     }
 
     [Fact]

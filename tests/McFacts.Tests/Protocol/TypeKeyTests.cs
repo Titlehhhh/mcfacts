@@ -5,11 +5,6 @@ using TruePath;
 
 namespace McFacts.Tests;
 
-/// <summary>
-/// Case-only type collisions are merged into one history under a derived key. That key has to be
-/// resolvable by <c>FindType</c>, which is how a packet field that references the type by its
-/// declared name gets its schema back.
-/// </summary>
 public class TypeKeyTests
 {
     [Fact]

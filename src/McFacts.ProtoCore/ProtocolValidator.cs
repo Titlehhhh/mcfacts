@@ -7,24 +7,8 @@ using Protodef.Enumerable;
 
 namespace ProtoCore;
 
-/// <summary>
-/// Checks the internal consistency of one parsed <c>protocol.json</c>: every packet type of a
-/// namespace must have a schema in the namespace's <c>packet</c> switch, and every id of the
-/// namespace's packet mapper must name an existing schema.
-/// <para>
-/// This validates the integrity of the minecraft-data checkout, not a request, so it is not part
-/// of the normal load path: it costs time on every run and answers a question no command asks.
-/// The <c>mcfacts validate</c> command runs it on demand.
-/// </para>
-/// </summary>
 public static class ProtocolValidator
 {
-    /// <summary>
-    /// Returns one entry per problem found, each already formatted for stderr. An empty list
-    /// means the protocol is consistent. Never writes to the console and never throws for a
-    /// malformed protocol: an unexpected failure while reading one namespace is reported as a
-    /// problem like any other.
-    /// </summary>
     public static IReadOnlyList<string> FindProblems(
         ProtodefProtocol protocol,
         ProtocolInfo info,
@@ -37,55 +21,112 @@ public static class ProtocolValidator
         {
             try
             {
-                var packets = ns.Types.Keys.Where(x => x.StartsWith("packet_"));
-
-                var container = ns.Types["packet"] as ProtodefContainer;
-
-
-                var mapper = container["params"] as ProtodefSwitch;
-
-                foreach (var packet in packets)
-                {
-                    if (!Contains(mapper, packet))
-                    {
-                        problems.Add(Problem(ns, relativePath,
-                            $"Packet {packet} does not contain in protocol {relativePath}"));
-                    }
-                }
-
-                var ids = container["name"] as ProtodefMapper;
-                foreach (var (packetId, packetName) in ids.Mappings)
-                {
-                    if (!mapper.Fields.ContainsKey(packetName))
-                    {
-                        problems.Add(Problem(ns, relativePath,
-                            $"Packet {packetName} for id {packetId} does not contain in protocol {relativePath}"));
-                    }
-                }
+                CheckNamespace(ns, relativePath, problems);
             }
-            catch (Exception e)
+            catch (Exception exception)
             {
-                problems.Add(Problem(ns, relativePath, e.Message));
+                problems.Add(Problem(
+                    ns, relativePath, $"unexpected {exception.GetType().Name}: {exception.Message}"));
             }
         }
 
         return problems;
     }
 
-    /// <summary>
-    /// The diagnostic the loader used to print, kept as two lines so existing reports read the
-    /// same and so the namespace and the file are named next to every problem.
-    /// </summary>
-    private static string Problem(
+    private static void CheckNamespace(
         FullnameNamespace ns,
         string relativePath,
-        string message) =>
-        $"Exception in namespace {ns.Fullname} path {relativePath}{Environment.NewLine}{message}";
+        List<string> problems)
+    {
+        if (!ns.Types.TryGetValue("packet", out var packetType) || packetType is null)
+        {
+            problems.Add(Problem(ns, relativePath, "namespace declares no 'packet' type"));
+            return;
+        }
+
+        if (packetType is not ProtodefContainer container)
+        {
+            problems.Add(Problem(
+                ns, relativePath,
+                $"unexpected shape: 'packet' is {NodeType(packetType)}, expected a container"));
+            return;
+        }
+
+        if (Field(container, "params") is not ProtodefSwitch parameters || parameters.Fields is null)
+        {
+            problems.Add(Problem(
+                ns, relativePath,
+                $"unexpected shape: 'packet.params' is {NodeType(Field(container, "params"))}, " +
+                "expected a switch with fields"));
+            return;
+        }
+
+        if (Field(container, "name") is not ProtodefMapper ids)
+        {
+            problems.Add(Problem(
+                ns, relativePath,
+                $"unexpected shape: 'packet.name' is {NodeType(Field(container, "name"))}, " +
+                "expected a mapper"));
+            return;
+        }
+
+        var cases = parameters.Fields;
+
+        AddDeclaredButMissing(parameters, ns, relativePath, problems);
+        AddMappedButMissing(ids, cases, ns, relativePath, problems);
+    }
+
+    private static void AddDeclaredButMissing(
+        ProtodefSwitch parameters,
+        FullnameNamespace ns,
+        string relativePath,
+        List<string> problems)
+    {
+        foreach (var packet in ns.Types.Keys.Where(
+                     key => key.StartsWith("packet_", StringComparison.Ordinal)))
+        {
+            if (Contains(parameters, packet))
+                continue;
+
+            problems.Add(Problem(
+                ns, relativePath,
+                $"packet '{packet}' is declared but missing from the 'params' switch"));
+        }
+    }
+
+    private static void AddMappedButMissing(
+        ProtodefMapper ids,
+        Dictionary<string, ProtodefType> cases,
+        FullnameNamespace ns,
+        string relativePath,
+        List<string> problems)
+    {
+        foreach (var (packetId, packetName) in ids.Mappings)
+        {
+            if (cases.ContainsKey(packetName))
+                continue;
+
+            problems.Add(Problem(
+                ns, relativePath,
+                $"packet id {packetId} maps to '{packetName}', " +
+                "which is missing from the 'params' switch"));
+        }
+    }
+
+    private static ProtodefType? Field(ProtodefContainer container, string name) =>
+        container.Fields
+            .FirstOrDefault(field => string.Equals(field.Name, name, StringComparison.Ordinal))
+            ?.Type;
+
+    private static string NodeType(ProtodefType? type) => type?.GetType().Name ?? "missing";
+
+    private static string Problem(FullnameNamespace ns, string relativePath, string message) =>
+        $"namespace {ns.Fullname} ({relativePath}): {message}";
 
     private static bool Contains(ProtodefSwitch sw, string name)
     {
-        return sw.Fields.Values
-            .Select(x=>x.ToString())
-            .Any(x => x == name);
+        return sw.Fields!.Values
+            .Select(value => value.ToString())
+            .Any(value => value == name);
     }
 }

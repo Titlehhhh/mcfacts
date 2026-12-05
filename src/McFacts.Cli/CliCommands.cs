@@ -1,4 +1,8 @@
 using System;
+using System.Collections.Generic;
+using System.CommandLine;
+using System.IO;
+using System.Linq;
 using McFacts.Protocol.Graph;
 using McFacts.Protocol.Loading;
 using McFacts.Protocol.Queries;
@@ -8,11 +12,6 @@ using ProtoCore;
 
 namespace McFacts.Cli;
 
-/// <summary>
-/// The behaviour of every command. Each handler receives the run context and the option values
-/// already parsed; validation of those values lives in <see cref="CommandContext"/> and
-/// <see cref="OptionValues"/>, not here.
-/// </summary>
 internal static class CliCommands
 {
     private const int DefaultMaxTextChars = 900;
@@ -43,6 +42,7 @@ internal static class CliCommands
 
     internal static int Usage(CommandContext context, int? top, string? kind)
     {
+        top = OptionValues.Top(top);
         context.Write(context.Usage.GetUsage(top, kind), CliJsonContext.Default.UsageSummaryArray);
         return CliApplication.Ok;
     }
@@ -61,13 +61,13 @@ internal static class CliCommands
 
     internal static int Packet(CommandContext context, string id)
     {
-        WriteSchema(context.Queries.GetPacketSchema(id, context.Format));
+        WriteSchema(context.Queries.GetPacketSchema(id, context.Format), context.Output, context.Error);
         return CliApplication.Ok;
     }
 
     internal static int Type(CommandContext context, string id)
     {
-        WriteSchema(context.Queries.GetTypeSchema(id, context.Format));
+        WriteSchema(context.Queries.GetTypeSchema(id, context.Format), context.Output, context.Error);
         return CliApplication.Ok;
     }
 
@@ -84,8 +84,12 @@ internal static class CliCommands
         string? ns,
         string? direction)
     {
-        // The request is checked before the model is loaded: a malformed invocation must not
-        // pay for parsing every protocol.json.
+        protocolVersion = OptionValues.ProtocolVersion(protocolVersion);
+
+        if (protocolVersion is not null && !string.IsNullOrWhiteSpace(id))
+            throw new InvalidOptionValueException(
+                "Command 'ids' accepts a packet id or --pv, not both.");
+
         if (protocolVersion is null)
         {
             if (!string.IsNullOrWhiteSpace(ns))
@@ -101,8 +105,10 @@ internal static class CliCommands
 
         if (protocolVersion is not null)
         {
+            var version = protocolVersion.Value;
+            EnsureProtocolAvailable(context, version);
             context.Write(
-                context.Queries.GetPacketIdMap(protocolVersion.Value, ns, direction),
+                context.Queries.GetPacketIdMap(version, ns, direction),
                 CliJsonContext.Default.PacketIdMapResult);
             return CliApplication.Ok;
         }
@@ -111,14 +117,31 @@ internal static class CliCommands
         return CliApplication.Ok;
     }
 
+    private static void EnsureProtocolAvailable(CommandContext context, int protocolVersion)
+    {
+        if (context.Catalog.Protocols.ContainsKey(protocolVersion))
+            return;
+
+        var options = context.Options;
+        if (protocolVersion < options.FromProtocol || protocolVersion > options.ToProtocol)
+        {
+            throw new InvalidOptionValueException(
+                $"Invalid --pv value '{protocolVersion}'. Expected a protocol version between " +
+                $"{options.FromProtocol} and {options.ToProtocol}.");
+        }
+
+        throw new ProtocolNotFoundException($"No data for protocol {protocolVersion}.");
+    }
+
     internal static int Chunks(CommandContext context, string? kind, string? filter, int? maxChars)
     {
+        maxChars = OptionValues.MaxChars(maxChars);
         var chunker = new ProtocolRagChunker(
             context.Repository,
             options: new ProtocolRagChunkOptions(MaxTextChars: maxChars ?? DefaultMaxTextChars));
 
         context.Write(
-            chunker.BuildChunks(kind ?? "all", filter),
+            chunker.BuildChunks(kind ?? ProtocolRagChunker.AllKind, filter),
             CliJsonContext.Default.ProtocolRagChunkSet);
         return CliApplication.Ok;
     }
@@ -131,45 +154,64 @@ internal static class CliCommands
 
     internal static int Validate(CommandContext context)
     {
-        // `validate` has no payload: every line it writes is a diagnostic, so a --format value is
-        // a request error rather than something to ignore.
-        if (context.FormatSpecified)
-            throw new InvalidOptionValueException(
-                "Command 'validate' does not accept --format: it writes diagnostics, not a payload.");
-
-        // stdout stays empty; the diagnostics go to stderr.
         var result = ProtocolDataLoader.Validate(context.Options, context.DataRoot);
 
         if (result.Problems.Count == 0)
         {
-            Console.Error.WriteLine(
+            context.Error.WriteLine(
                 $"ok: {result.ProtocolFileCount} protocol file(s) checked, no problems");
             return CliApplication.Ok;
         }
 
-        foreach (var problem in result.Problems)
-            Console.Error.WriteLine(problem);
+        throw new ProtocolValidationException(ValidationMessage(result));
+    }
 
-        throw new ProtocolValidationException(
-            $"{result.Problems.Count} problem(s) in {result.ProtocolFileCount} protocol file(s)");
+    internal static string ValidationMessage(ProtocolValidationResult result)
+    {
+        var lines = new List<string>(result.Problems);
+        lines.Add($"{result.Problems.Count} problem(s) in {result.ProtocolFileCount} protocol file(s)");
+        return string.Join("\n", lines);
     }
 
     internal static int Versions(CommandContext context)
     {
-        // `versions` is answered from the version catalogue alone: no protocol.json parsing,
-        // no ProtocolMap, no histories, no repository.
         context.Write(context.CatalogQueries.GetVersions(), CliJsonContext.Default.ProtocolVersionsResult);
         return CliApplication.Ok;
     }
 
     internal static int EntityTypes(CommandContext context, int? protocolVersion, string? filter)
     {
-        var protocol = protocolVersion ?? context.Options.ToProtocol;
-        var catalog = ProtocolCatalog.Create(context.DataRoot, protocol, protocol);
+        protocolVersion = OptionValues.ProtocolVersion(protocolVersion);
+
+        if (protocolVersion is null)
+        {
+            var catalog = context.Catalog;
+            var protocol = NewestEntityProtocol(catalog);
+            context.Write(
+                EntityTypeLoader.Load(catalog, context.DataRoot, protocol, filter),
+                CliJsonContext.Default.EntityTypesResult);
+            return CliApplication.Ok;
+        }
+
+        var selected = protocolVersion.Value;
+        var single = ProtocolCatalog.Create(context.DataRoot, selected, selected);
         context.Write(
-            EntityTypeLoader.Load(catalog, context.DataRoot, protocol, filter),
+            EntityTypeLoader.Load(single, context.DataRoot, selected, filter),
             CliJsonContext.Default.EntityTypesResult);
         return CliApplication.Ok;
+    }
+
+    internal static int NewestEntityProtocol(ProtocolCatalog catalog)
+    {
+        var candidates = catalog.Protocols
+            .Where(item => item.Value.EntitySources.Count > 0)
+            .Select(item => item.Key)
+            .ToArray();
+
+        if (candidates.Length == 0)
+            throw new ProtocolNotFoundException("No loaded protocol has an entity type registry.");
+
+        return candidates[^1];
     }
 
     internal static int Order(CommandContext context)
@@ -189,41 +231,27 @@ internal static class CliCommands
         return CliApplication.Ok;
     }
 
-    internal static int BuildCache(CommandContext context)
+    internal static int Version(DataRootResolver dataRoots, ParseResult parseResult, TextWriter output)
     {
-        context.Write(
-            ProtocolDataLoader.BuildModelCache(context.Options, context.DataRoot),
-            CliJsonContext.Default.ModelCacheBuildResult);
-        return CliApplication.Ok;
-    }
-
-    /// <summary>
-    /// The <c>--version</c> payload: the tool version plus a one-line description of the data
-    /// checkout. The data line is best effort: an unconfigured or broken checkout still exits 0
-    /// and says why, so the tool version is always readable.
-    /// </summary>
-    internal static int Version(string? dataRootArgument)
-    {
-        Console.Out.WriteLine($"mcfacts {CliApplication.InformationalVersion}");
-
-        var fromEnvironment = Environment.GetEnvironmentVariable(DataRoot.RootEnvironmentVariable);
-        if (string.IsNullOrWhiteSpace(dataRootArgument) && string.IsNullOrWhiteSpace(fromEnvironment))
-        {
-            Console.Out.WriteLine("data: not configured (--data or MCFACTS_DATA)");
-            return CliApplication.Ok;
-        }
+        output.WriteLine($"mcfacts {CliApplication.InformationalVersion}");
 
         try
         {
-            var resolved = DataRoot.Resolve(dataRootArgument, fromEnvironment);
+            var resolved = dataRoots.TryGet(parseResult);
+            if (resolved is null)
+            {
+                output.WriteLine("data: not configured (--data or MCFACTS_DATA)");
+                return CliApplication.Ok;
+            }
+
             var summary = ProtocolDataLoader.Summarize(new ProtocolDataOptions(), resolved);
-            Console.Out.WriteLine(
+            output.WriteLine(
                 $"data {summary.MinecraftVersion} (pv {summary.ProtocolVersion}), " +
-                $"{summary.ProtocolCount} protocols, fingerprint {summary.Fingerprint}");
+                $"{summary.ProtocolCount} protocols");
         }
         catch (Exception exception)
         {
-            Console.Out.WriteLine($"data: unavailable ({Describe(exception)})");
+            output.WriteLine($"data: unavailable ({Describe(exception)})");
         }
 
         return CliApplication.Ok;
@@ -239,15 +267,13 @@ internal static class CliCommands
         return (newline < 0 ? message : message[..newline]).Trim();
     }
 
-    private static void WriteSchema(SchemaResult result)
+    internal static void WriteSchema(SchemaResult result, TextWriter output, TextWriter diagnostics)
     {
-        // The schema is already rendered in the requested format; re-serializing the whole
-        // SchemaResult record would bury it as a triple escaped-string-inside-JSON payload.
-        Console.Out.WriteLine($"Id: {result.Id}");
-        Console.Out.WriteLine($"Name: {result.Name}");
-        Console.Out.WriteLine($"ComplexityScore: {result.ComplexityScore}");
-        Console.Out.WriteLine($"Tier: {result.Tier}");
-        Console.Out.WriteLine();
-        Console.Out.WriteLine(result.Schema);
+        diagnostics.WriteLine($"Id: {result.Id}");
+        diagnostics.WriteLine($"Name: {result.Name}");
+        diagnostics.WriteLine($"ComplexityScore: {result.ComplexityScore}");
+        diagnostics.WriteLine($"Tier: {result.Tier}");
+        diagnostics.WriteLine();
+        output.WriteLine(result.Schema);
     }
 }

@@ -7,92 +7,6 @@ using Protodef.Primitive;
 
 namespace Protodef.Converters;
 
-/// <summary>How a ProtoDef construct appears in <c>protocol.json</c>.</summary>
-internal enum ProtodefForm
-{
-    /// <summary>A bare string that names a leaf node (<c>varint</c>, <c>bool</c>, …).</summary>
-    Primitive,
-
-    /// <summary>A bare string that names a fixed-width number (<c>u8</c>, <c>li32</c>, …).</summary>
-    Number,
-
-    Container,
-    BitField,
-    BitFlags,
-    Buffer,
-    Mapper,
-    Array,
-    Option,
-    PrefixedString,
-    Switch,
-    CustomSwitch,
-    TopBitSetTerminatedArray,
-    RegistryEntryHolder,
-    RegistryEntryHolderSet,
-    Loop
-}
-
-/// <summary>
-/// One ProtoDef type name: how it is spelled, how the reader treats it, the node it builds and,
-/// for numbers, the CLR type it maps to. This is the single table the reader, the writer and
-/// <see cref="ProtodefTypeAnalyzer"/> share; adding a construct means adding one entry here.
-/// </summary>
-internal sealed class ProtodefTypeName
-{
-    public ProtodefTypeName(
-        string name,
-        ProtodefForm form,
-        Type? nodeType = null,
-        string? clrName = null,
-        bool signed = false,
-        ByteOrder order = ByteOrder.BigEndian,
-        Func<ProtodefType>? create = null,
-        string[]? aliases = null)
-    {
-        Name = name;
-        Form = form;
-        NodeType = nodeType;
-        ClrName = clrName;
-        Signed = signed;
-        Order = order;
-        Create = create;
-        Aliases = aliases ?? [];
-    }
-
-    /// <summary>The canonical ProtoDef spelling, used when writing a schema back out.</summary>
-    public string Name { get; }
-
-    public ProtodefForm Form { get; }
-
-    /// <summary>The node type this construct creates, when it creates one directly.</summary>
-    public Type? NodeType { get; }
-
-    /// <summary>CLR type name of a fixed-width number (<c>u8</c> → <c>byte</c>).</summary>
-    public string? ClrName { get; }
-
-    public bool Signed { get; }
-
-    public ByteOrder Order { get; }
-
-    /// <summary>Factory for leaf nodes read from a bare string; null for parameterized forms.</summary>
-    public Func<ProtodefType>? Create { get; }
-
-    /// <summary>Extra spellings the reader accepts for this construct.</summary>
-    public IReadOnlyList<string> Aliases { get; }
-
-    public ProtodefNumericType CreateNumber()
-    {
-        if (Form != ProtodefForm.Number || ClrName is null)
-            throw new InvalidOperationException($"'{Name}' is not a fixed-width number.");
-
-        return new ProtodefNumericType(ClrName, Name, Signed, Order);
-    }
-}
-
-/// <summary>
-/// The one registry of ProtoDef type names. Reader dispatch, writer spelling and the kind names
-/// <see cref="ProtodefTypeAnalyzer"/> reports all come from the entries below.
-/// </summary>
 internal static class ProtodefTypeNames
 {
     public static readonly ProtodefTypeName VarInt =
@@ -137,10 +51,6 @@ internal static class ProtodefTypeNames
     public static readonly ProtodefTypeName Switch =
         new("switch", ProtodefForm.Switch, typeof(ProtodefSwitch));
 
-    /// <summary>
-    /// The parameterized switch. <c>particleData</c> and <c>entityMetadataItem</c> are the names
-    /// the minecraft-data files use for the same <c>["name", {"compareTo": …}]</c> form.
-    /// </summary>
     public static readonly ProtodefTypeName CustomSwitch = new(
         "cus_switch",
         ProtodefForm.CustomSwitch,
@@ -159,10 +69,6 @@ internal static class ProtodefTypeNames
         new("registryEntryHolderSet", ProtodefForm.RegistryEntryHolderSet,
             typeof(ProtodefRegistryEntryHolderSet));
 
-    /// <summary>
-    /// The loop form. <c>entityMetadataLoop</c> is how the minecraft-data files name the same
-    /// <c>{"endVal": …, "type": …}</c> construct.
-    /// </summary>
     public static readonly ProtodefTypeName Loop =
         new("loop", ProtodefForm.Loop, typeof(ProtodefLoop), aliases: ["entityMetadataLoop"]);
 
@@ -187,7 +93,6 @@ internal static class ProtodefTypeNames
     public static readonly ProtodefTypeName F64 = Number("f64", "double");
     public static readonly ProtodefTypeName Lf64 = Number("lf64", "double", order: ByteOrder.LittleEndian);
 
-    /// <summary>Every fixed-width number, in declaration order.</summary>
     public static readonly IReadOnlyList<ProtodefTypeName> Numbers =
     [
         I8, U8, I16, U16, Li16, Lu16, I32, U32, Li32, Lu32,
@@ -205,13 +110,9 @@ internal static class ProtodefTypeNames
         .. Numbers
     ];
 
-    /// <summary>Name (canonical or alias) → entry. The reader looks every array form up here.</summary>
     private static readonly FrozenDictionary<string, ProtodefTypeName> Lookup = BuildLookup();
 
-    /// <summary>Node type → canonical name, used by <see cref="ProtodefTypeAnalyzer"/>.</summary>
-    private static readonly FrozenDictionary<Type, string> KindNames = All
-        .Where(entry => entry.NodeType is not null && entry.Form != ProtodefForm.Number)
-        .ToFrozenDictionary(entry => entry.NodeType!, entry => entry.Name);
+    private static readonly FrozenDictionary<Type, string> KindNames = BuildKindNames();
 
     public static bool TryGet(string name, out ProtodefTypeName entry) =>
         Lookup.TryGetValue(name, out entry!);
@@ -220,6 +121,16 @@ internal static class ProtodefTypeNames
         KindNames.TryGetValue(type.GetType(), out var name)
             ? name
             : throw new InvalidOperationException($"Type {type.GetType()} is not supported.");
+
+    private static FrozenDictionary<Type, string> BuildKindNames()
+    {
+        var names = All
+            .Where(entry => entry.NodeType is not null && entry.Form != ProtodefForm.Number)
+            .ToDictionary(entry => entry.NodeType!, entry => entry.Name);
+        names[typeof(ProtodefNamespace)] = "namespace";
+        names[typeof(ProtodefProtocol)] = "protocol";
+        return names.ToFrozenDictionary();
+    }
 
     private static FrozenDictionary<string, ProtodefTypeName> BuildLookup()
     {

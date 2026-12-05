@@ -1,11 +1,10 @@
-﻿namespace Protodef.Enumerable;
+namespace Protodef.Enumerable;
 
 public sealed class ProtodefArray : ProtodefType
 {
-    public ProtodefType Type { get; set; }
+    public required ProtodefType Type { get; set; }
 
     public ProtodefType? CountType { get; set; }
-
 
     public object? Count { get; set; }
 
@@ -21,26 +20,17 @@ public sealed class ProtodefArray : ProtodefType
 
     public override bool TryReplaceChild(string? key, ProtodefType oldChild, ProtodefType newChild)
     {
-        if (ReferenceEquals(CountType, oldChild) || key == "countType")
-        {
+        ArgumentNullException.ThrowIfNull(newChild);
+        if (!TrySelectChild(key, oldChild, Children, out var matchedKey))
+            return false;
+
+        DetachChild(oldChild);
+        if (matchedKey == "countType")
             CountType = newChild;
-            return true;
-        }
-
-        if (ReferenceEquals(Type, oldChild) || key == "type")
-        {
+        else
             Type = newChild;
-            return true;
-        }
-
-        return false;
-    }
-
-    public override string? GetClrType()
-    {
-        var netType = Type.GetClrType();
-        if (netType is not null) return netType + "[]";
-        return null;
+        AttachChild(newChild, matchedKey);
+        return true;
     }
 
     public override object Clone()
@@ -48,12 +38,10 @@ public sealed class ProtodefArray : ProtodefType
         var owner = new ProtodefArray
         {
             Type = (ProtodefType)Type.Clone(),
-            CountType = CountType?.Clone() as ProtodefType,
+            CountType = (ProtodefType?)CountType?.Clone(),
             Count = Count
         };
 
-        if (owner.CountType is not null) owner.CountType.Parent = owner;
-        owner.Type.Parent = owner;
-        return owner;
+        return FinishClone(owner, this);
     }
 }

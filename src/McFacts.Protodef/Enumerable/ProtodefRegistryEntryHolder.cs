@@ -1,19 +1,10 @@
-﻿namespace Protodef.Enumerable;
+namespace Protodef.Enumerable;
 
 public class ProtodefRegistryEntryHolder : ProtodefType
 {
-    public string BaseName { get; set; }
+    public required string BaseName { get; set; }
 
-    public ProtodefContainerField Otherwise { get; set; } 
-    public override object Clone()
-    {
-        var newObj = new ProtodefRegistryEntryHolder
-        {
-            BaseName = BaseName,
-            Otherwise = (ProtodefContainerField)Otherwise.Clone()
-        };
-        return newObj;
-    }
+    public required ProtodefContainerField Otherwise { get; set; }
 
     protected override IEnumerable<KeyValuePair<string?, ProtodefType>> ChildrenImpl
     {
@@ -22,16 +13,27 @@ public class ProtodefRegistryEntryHolder : ProtodefType
             yield return new KeyValuePair<string?, ProtodefType>("otherwise", Otherwise.Type);
         }
     }
-    
+
     public override bool TryReplaceChild(string? key, ProtodefType oldChild, ProtodefType newChild)
     {
-        base.TryReplaceChild(key, oldChild, newChild);
-        if (ReferenceEquals(Otherwise.Type, oldChild) || key == "otherwise")
-        {
-            Otherwise.Type = newChild;
-            return true;
-        }
+        ArgumentNullException.ThrowIfNull(newChild);
+        if (!TrySelectChild(key, oldChild, Children, out var matchedKey))
+            return false;
 
-        return false;
+        DetachChild(oldChild);
+        Otherwise.Type = newChild;
+        AttachChild(newChild, matchedKey);
+        return true;
+    }
+
+    public override object Clone()
+    {
+        return FinishClone(
+            new ProtodefRegistryEntryHolder
+            {
+                BaseName = BaseName,
+                Otherwise = Otherwise.Clone()
+            },
+            this);
     }
 }

@@ -1,28 +1,30 @@
-﻿namespace Protodef;
+namespace Protodef;
 
 public sealed class ProtodefTopBitSetTerminatedArray : ProtodefType
 {
-    public ProtodefType Type { get; set; }
+    public required ProtodefType Type { get; set; }
 
     protected override IEnumerable<KeyValuePair<string?, ProtodefType>> ChildrenImpl
     {
         get { yield return new KeyValuePair<string?, ProtodefType>("type", Type); }
     }
-    
+
     public override bool TryReplaceChild(string? key, ProtodefType oldChild, ProtodefType newChild)
     {
-        base.TryReplaceChild(key, oldChild, newChild);
-        if (ReferenceEquals(Type, oldChild) || key == "type")
-        {
-            Type = newChild;
-            return true;
-        }
+        ArgumentNullException.ThrowIfNull(newChild);
+        if (!TrySelectChild(key, oldChild, Children, out var matchedKey))
+            return false;
 
-        return false;
+        DetachChild(oldChild);
+        Type = newChild;
+        AttachChild(newChild, matchedKey);
+        return true;
     }
 
     public override object Clone()
     {
-        return new ProtodefTopBitSetTerminatedArray { Type = (ProtodefType)Type.Clone() };
+        return FinishClone(
+            new ProtodefTopBitSetTerminatedArray { Type = (ProtodefType)Type.Clone() },
+            this);
     }
 }

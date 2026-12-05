@@ -3,12 +3,6 @@ using Protodef.Primitive;
 
 namespace Protodef.Comparers;
 
-/// <summary>
-/// The single place that compares ProtoDef type trees by structure ("same shape, different
-/// instance"). <see cref="ProtodefType"/> itself uses reference equality, so every caller that
-/// means structure — history collapsing, conflict detection, field comparison — has to opt in
-/// through this comparer.
-/// </summary>
 public sealed class ProtodefTypeStructuralComparer : IEqualityComparer<ProtodefType>
 {
     public static readonly ProtodefTypeStructuralComparer Instance = new();
@@ -63,18 +57,19 @@ public sealed class ProtodefTypeStructuralComparer : IEqualityComparer<ProtodefT
             ProtodefContainer container => HashCode.Combine(
                 obj.GetType(), FieldsHash(container)),
             ProtodefArray array => HashCode.Combine(
-                obj.GetType(), GetHashCode(array.Type), NullableHash(array.CountType), array.Count),
+                obj.GetType(), NullableHash(array.Type), NullableHash(array.CountType), array.Count),
             ProtodefBuffer buffer => HashCode.Combine(
                 obj.GetType(), NullableHash(buffer.CountType), buffer.Count, buffer.Rest),
             ProtodefMapper mapper => HashCode.Combine(
-                obj.GetType(), GetHashCode(mapper.Type), DictionaryHash(mapper.Mappings)),
-            ProtodefSwitch @switch => HashCode.Combine(
-                obj.GetType(), @switch.CompareTo, @switch.CompareToValue,
-                TypeMapHash(@switch.Fields), NullableHash(@switch.Default)),
-            ProtodefOption option => HashCode.Combine(obj.GetType(), GetHashCode(option.Type)),
-            ProtodefLoop loop => HashCode.Combine(obj.GetType(), loop.EndValue, loop.LoopName, GetHashCode(loop.Type)),
-            ProtodefPrefixedString prefixed => HashCode.Combine(obj.GetType(), GetHashCode(prefixed.CountType)),
-            ProtodefTopBitSetTerminatedArray topBitSet => HashCode.Combine(obj.GetType(), GetHashCode(topBitSet.Type)),
+                obj.GetType(), NullableHash(mapper.Type), DictionaryHash(mapper.Mappings)),
+            ProtodefCustomSwitch customSwitch => HashCode.Combine(
+                obj.GetType(), customSwitch.Owner, SwitchHash(customSwitch)),
+            ProtodefSwitch @switch => HashCode.Combine(obj.GetType(), SwitchHash(@switch)),
+            ProtodefOption option => HashCode.Combine(obj.GetType(), NullableHash(option.Type)),
+            ProtodefLoop loop => HashCode.Combine(
+                obj.GetType(), loop.EndValue, loop.LoopName, NullableHash(loop.Type)),
+            ProtodefPrefixedString prefixed => HashCode.Combine(obj.GetType(), NullableHash(prefixed.CountType)),
+            ProtodefTopBitSetTerminatedArray topBitSet => HashCode.Combine(obj.GetType(), NullableHash(topBitSet.Type)),
             ProtodefRegistryEntryHolder holder => HashCode.Combine(
                 obj.GetType(), holder.BaseName, FieldHash(holder.Otherwise)),
             ProtodefRegistryEntryHolderSet holderSet => HashCode.Combine(
@@ -83,7 +78,8 @@ public sealed class ProtodefTypeStructuralComparer : IEqualityComparer<ProtodefT
             ProtodefBitFlags bitFlags => HashCode.Combine(
                 obj.GetType(), bitFlags.Type, bitFlags.Big, bitFlags.Shift, FlagsHash(bitFlags.Flags)),
             ProtodefNamespace ns => HashCode.Combine(obj.GetType(), TypeMapHash(ns.Types)),
-            ProtodefProtocol protocol => HashCode.Combine(obj.GetType(), TypeMapHash(protocol.Types)),
+            ProtodefProtocol protocol => HashCode.Combine(
+                obj.GetType(), TypeMapHash(protocol.Types), NamespacesHash(protocol.Namespaces)),
             _ => throw new NotSupportedException(
                 $"Structural hashing is not implemented for {obj.GetType().FullName}.")
         };
@@ -99,7 +95,8 @@ public sealed class ProtodefTypeStructuralComparer : IEqualityComparer<ProtodefT
         {
             var left = x.Fields[index];
             var right = y.Fields[index];
-            if (left.Anon != right.Anon || left.Name != right.Name || !Equals(left.Type, right.Type))
+            if (left.Anon != right.Anon || left.Name != right.Name || left.WireIndex != right.WireIndex
+                || !Equals(left.Type, right.Type))
                 return false;
         }
 
@@ -158,16 +155,32 @@ public sealed class ProtodefTypeStructuralComparer : IEqualityComparer<ProtodefT
 
     private bool NamespaceEquals(ProtodefNamespace x, ProtodefNamespace y) => TypeMapsEqual(x.Types, y.Types);
 
-    private bool ProtocolEquals(ProtodefProtocol x, ProtodefProtocol y) =>
-        TypeMapsEqual(x.Types, y.Types)
-        && x.Namespaces.Count == y.Namespaces.Count
-        && x.Namespaces.All(kv => y.Namespaces.TryGetValue(kv.Key, out var other) && NamespaceEquals(kv.Value, other));
+    private bool ProtocolEquals(ProtodefProtocol x, ProtodefProtocol y)
+    {
+        if (!TypeMapsEqual(x.Types, y.Types)) return false;
+        if (x.Namespaces.Count != y.Namespaces.Count) return false;
+
+        var right = new Dictionary<string, ProtodefNamespace>(y.Namespaces, StringComparer.Ordinal);
+        foreach (var kv in x.Namespaces)
+        {
+            if (!right.TryGetValue(kv.Key, out var other)) return false;
+            if (kv.Value is null)
+            {
+                if (other is not null) return false;
+                continue;
+            }
+
+            if (other is null || !NamespaceEquals(kv.Value, other)) return false;
+        }
+
+        return true;
+    }
 
     private bool FieldEquals(ProtodefContainerField? x, ProtodefContainerField? y)
     {
         if (ReferenceEquals(x, y)) return true;
         if (x is null || y is null) return false;
-        return x.Anon == y.Anon && x.Name == y.Name && Equals(x.Type, y.Type);
+        return x.Anon == y.Anon && x.Name == y.Name && x.WireIndex == y.WireIndex && Equals(x.Type, y.Type);
     }
 
     private static bool TypeMapsEqual(Dictionary<string, ProtodefType>? x, Dictionary<string, ProtodefType>? y)
@@ -175,13 +188,40 @@ public sealed class ProtodefTypeStructuralComparer : IEqualityComparer<ProtodefT
         if (ReferenceEquals(x, y)) return true;
         if (x is null || y is null) return false;
         if (x.Count != y.Count) return false;
-        return x.All(kv => y.TryGetValue(kv.Key, out var other) && Instance.Equals(kv.Value, other));
+
+        var right = new Dictionary<string, ProtodefType>(y, StringComparer.Ordinal);
+        foreach (var kv in x)
+        {
+            if (!right.TryGetValue(kv.Key, out var other)) return false;
+            if (!Instance.Equals(kv.Value, other)) return false;
+        }
+
+        return true;
     }
 
-    private static bool DictionariesEqual(Dictionary<string, string> x, Dictionary<string, string> y) =>
-        x.Count == y.Count && x.All(kv => y.TryGetValue(kv.Key, out var value) && value == kv.Value);
+    private static bool DictionariesEqual(Dictionary<string, string>? x, Dictionary<string, string>? y)
+    {
+        if (ReferenceEquals(x, y)) return true;
+        if (x is null || y is null) return false;
+        if (x.Count != y.Count) return false;
+
+        var right = new Dictionary<string, string>(y, StringComparer.Ordinal);
+        foreach (var kv in x)
+        {
+            if (!right.TryGetValue(kv.Key, out var value)) return false;
+            if (value != kv.Value) return false;
+        }
+
+        return true;
+    }
 
     private static int NullableHash(ProtodefType? type) => type is null ? 0 : Instance.GetHashCode(type);
+
+    private static int SwitchHash(ProtodefSwitch @switch) => HashCode.Combine(
+        @switch.CompareTo,
+        @switch.CompareToValue,
+        TypeMapHash(@switch.Fields),
+        NullableHash(@switch.Default));
 
     private static int FieldsHash(ProtodefContainer container)
     {
@@ -192,7 +232,16 @@ public sealed class ProtodefTypeStructuralComparer : IEqualityComparer<ProtodefT
     }
 
     private static int FieldHash(ProtodefContainerField field) =>
-        HashCode.Combine(field.Anon, field.Name, NullableHash(field.Type));
+        HashCode.Combine(field.Anon, field.Name, field.WireIndex, NullableHash(field.Type));
+
+    private static int NamespacesHash(Dictionary<string, ProtodefNamespace>? namespaces)
+    {
+        if (namespaces is null) return 0;
+        var hash = 0;
+        foreach (var (key, value) in namespaces)
+            hash ^= HashCode.Combine(key, value is null ? 0 : Instance.GetHashCode(value));
+        return hash;
+    }
 
     private static int TypeMapHash(Dictionary<string, ProtodefType>? types)
     {

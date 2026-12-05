@@ -4,10 +4,6 @@ using Protodef;
 
 namespace McFacts.Tests;
 
-/// <summary>
-/// <see cref="ProtocolGraphBuilder.Build"/> is a query over immutable data: calling it twice on the
-/// same builder has to answer the same thing, not return one build merged into another.
-/// </summary>
 public class GraphBuilderTests
 {
     private static readonly ProtocolRange Range = new(735, 777);
@@ -30,6 +26,40 @@ public class GraphBuilderTests
             second.Stats.TopShapes.Select(rank => (rank.Label, rank.Count)));
     }
 
+    [Fact]
+    public void ExactNamespaceIncludesItsPackets()
+    {
+        var graph = new ProtocolGraphBuilder(new StubRepository()).Build(ns: "play.toClient");
+
+        Assert.Contains(
+            graph.Nodes,
+            node => node.Kind == "packet" && node.Id == "packet:play.toClient.sample");
+    }
+
+    [Fact]
+    public void ParentNamespaceIncludesNestedNamespaces()
+    {
+        var graph = new ProtocolGraphBuilder(new StubRepository()).Build(ns: "play");
+
+        Assert.Contains(
+            graph.Nodes,
+            node => node.Kind == "packet" && node.Id == "packet:play.toClient.sample");
+    }
+
+    [Fact]
+    public void NamespaceFilterAppliesToNamedTypeNodesToo()
+    {
+        var builder = new ProtocolGraphBuilder(new StubRepository());
+
+        var inside = builder.Build(ns: "play.toClient");
+        var outside = builder.Build(ns: "status");
+
+        Assert.Contains(
+            inside.Nodes,
+            node => node.Kind == "namedType" && node.Id == "type:play.toClient.sample_type");
+        Assert.Empty(outside.Nodes);
+    }
+
     private sealed class StubRepository : IProtocolRepository
     {
         private readonly TypeHistory _packetHistory;
@@ -45,20 +75,21 @@ public class GraphBuilderTests
             {
                 Id = "play.toClient.sample",
                 Name = "Sample",
-                History = { [Range] = fields }
+                History = new Dictionary<ProtocolRange, ProtodefType?> { [Range] = fields }
             };
 
             _typeHistory = new TypeHistory
             {
                 Id = "play.toClient.sample_type",
                 Name = "SampleType",
-                History = { [Range] = TypeFactory.Container(("value", new Protodef.Primitive.ProtodefVarInt())) }
+                History = new Dictionary<ProtocolRange, ProtodefType?>
+                {
+                    [Range] = TypeFactory.Container(("value", new Protodef.Primitive.ProtodefVarInt()))
+                }
             };
         }
 
         public ProtocolRange GetSupportedProtocols() => Range;
-
-        public IReadOnlyList<ProtocolVersionEntry> GetVersions() => [];
 
         public IEnumerable<string> GetTypes() => [_typeHistory.Id];
 
@@ -76,8 +107,6 @@ public class GraphBuilderTests
         public PacketDefinition GetPacket(string id) => GetPackets()["play.toClient"]["sample"];
 
         public PacketDefinition GetPacket(string nameSpace, string name) => GetPacket(nameSpace + "." + name);
-
-        public IEnumerable<string> GetPacketMappers() => [_packetHistory.Id];
 
         public TypeHistory GetTypeHistory(string id) => _typeHistory;
 

@@ -50,11 +50,8 @@ primitive/custom types.
 - `ProtocolRagChunker` emits deterministic structural chunks for embedding/search ingestion.
 - `ProtocolSchemaSerializer` emits JSON or TOON.
 
-`ProtocolModelCache` (`data build-cache`) writes the whole model — every unique in-range
-`protocol.json` tree plus the type histories that point into it — into
-`<checkout root>/.mcfacts/`, and `ProtocolDataLoader.LoadRepository` reads it back when the
-fingerprint of the data matches. The cache is optional: without it the model is built exactly as
-described above.
+The model is built in memory on every run: there is no precomputed artifact to create, keep
+invalidated, or ship alongside the checkout.
 
 ## Packet and type separation
 
@@ -69,6 +66,11 @@ expected to contain:
 Packet payloads may be `void` or may point at named types. Type resolution is namespace-aware:
 the repository tries local namespace names first and then shared/global names. This is why
 manual raw-JSON inspection is easy to get wrong.
+
+Type histories are keyed by canonical path: a path declared once is its own key, while several
+paths that differ only by case are merged into one history whose key is the first path with its
+last segment Pascalized (`play.toClient.foo` → `play.toClient.Foo`). Lookup builds its candidates
+with the same function, so a merged key is always resolvable.
 
 ## CLI
 
@@ -89,8 +91,8 @@ After `dotnet pack` and `dotnet tool install`, the same commands are `mcfacts <c
 The canonical command list is `mcfacts --help`; `README.md` carries a one-line-per-command
 overview. There is no second list here to drift from it.
 
-Every command accepts `--data <checkout root>` (see "Where the data lives") and
-`--format json|toon`.
+Every command accepts `--data <checkout root>` (see "Where the data lives"). Every command
+except `validate` accepts `--format json|toon`; `validate` writes diagnostics, not a payload.
 
 Exit codes:
 

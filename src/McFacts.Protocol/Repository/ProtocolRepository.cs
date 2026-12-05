@@ -1,9 +1,9 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Threading;
-using Humanizer;
 using MinecraftData;
 using ProtoCore;
 using Protodef;
@@ -12,97 +12,12 @@ using Protodef.Primitive;
 
 namespace McFacts.Protocol.Repository;
 
-public record PacketIdEntry(ProtocolRange Range, int Id);
-
-/// <summary>Identity of one packet in the repository's single definition cache.</summary>
-internal readonly record struct PacketKey(string Namespace, string Name);
-
-public class PacketDefinition
-{
-    private readonly string _namespace;
-    private readonly TypeHistory? _eagerHistory;
-    private readonly IReadOnlyDictionary<string, TypeHistory>? _types;
-    private readonly List<PacketPart> _parts = new();
-    private readonly Lazy<Dictionary<ProtocolRange, ProtodefType?>> _history;
-
-    public PacketDefinition(string ns, string name, TypeHistory history)
-    {
-        Namespace = ns;
-        Name = name;
-        _namespace = ns;
-        _eagerHistory = history;
-        _history = new Lazy<Dictionary<ProtocolRange, ProtodefType?>>(
-            () => history.History,
-            LazyThreadSafetyMode.ExecutionAndPublication);
-    }
-
-    /// <summary>
-    /// Creates a definition whose version history is assembled from <paramref name="parts"/> on
-    /// first access. <paramref name="types"/> supplies the named types the packet fields reference.
-    /// </summary>
-    internal PacketDefinition(string ns, string name, IReadOnlyDictionary<string, TypeHistory> types)
-    {
-        Namespace = ns;
-        Name = name;
-        _namespace = ns;
-        _types = types;
-        _history = new Lazy<Dictionary<ProtocolRange, ProtodefType?>>(
-            BuildHistory,
-            LazyThreadSafetyMode.ExecutionAndPublication);
-    }
-
-    public string Namespace { get; set; }
-    public string Name { get; set; }
-
-    public Dictionary<ProtocolRange, ProtodefType?> History => _history.Value;
-
-    /// <summary>Hex packet ID per mapper version range. Multiple entries if ID changed between versions.</summary>
-    public List<PacketIdEntry> PacketIds { get; } = new();
-
-    /// <summary>Records one version range's field so the merged history can be deferred.</summary>
-    internal void AddPart(ProtocolRange range, string fieldKey, string? customTypeName)
-    {
-        _parts.Add(new PacketPart(range, fieldKey, customTypeName));
-    }
-
-    private Dictionary<ProtocolRange, ProtodefType?> BuildHistory()
-    {
-        if (_eagerHistory is not null)
-            return _eagerHistory.History;
-
-        TypeHistory? merged = null;
-
-        foreach (var part in _parts)
-        {
-            var found = part.CustomTypeName is null
-                ? new TypeHistory
-                {
-                    Name = Name,
-                    Id = part.FieldKey,
-                    History = { { part.Range, new ProtodefVoid() } }
-                }
-                : ProtocolRepository.FindType(_namespace, part.CustomTypeName, _types!);
-
-            merged = merged is null ? found : HistoryBuilder.MergeTypeHistories(merged, found);
-        }
-
-        return merged?.History ?? new Dictionary<ProtocolRange, ProtodefType?>();
-    }
-
-    private readonly record struct PacketPart(ProtocolRange Range, string FieldKey, string? CustomTypeName);
-}
-
 public class ProtocolRepository : IProtocolRepository
 {
-    private readonly ProtocolCatalog _map;
-
     private readonly ProtocolRange _range;
     private readonly IReadOnlyDictionary<string, TypeHistory> _types;
     private readonly string[] _nativeTypes;
 
-    // One cache for both entry points: GetPacket(name) fills in a single definition, GetPackets()
-    // resolves the sorted key list through the same cache. A packet built by either path is the
-    // same object, and the key list is sorted explicitly rather than following hash buckets.
     private readonly ConcurrentDictionary<PacketKey, Lazy<PacketDefinition>> _packetCache = new();
 
     private readonly Lazy<PacketCatalogue> _packetCatalogue;
@@ -110,32 +25,21 @@ public class ProtocolRepository : IProtocolRepository
     public ProtocolRepository(
         ProtocolRange range,
         ProtocolCatalog map,
-        IReadOnlyDictionary<string, TypeHistory> types,
-        IReadOnlyList<string>? nativeTypes = null)
+        IReadOnlyDictionary<string, TypeHistory> types)
     {
         _range = range;
-        _map = map;
         _types = types;
-        // A precomputed model carries the native type names with it: computing them means
-        // walking every parsed protocol, which the cache path does not have to pay.
-        _nativeTypes = nativeTypes?.ToArray() ?? HistoryBuilder.GetNativeTypeNames(map);
+        _nativeTypes = HistoryBuilder.GetNativeTypeNames(map);
         _packetCatalogue = new Lazy<PacketCatalogue>(
             BuildPacketCatalogue,
             LazyThreadSafetyMode.ExecutionAndPublication);
     }
 
-    /// <summary>
-    /// Every packet definition, grouped by namespace. Namespaces and packet names are emitted in
-    /// <see cref="StringComparer.Ordinal"/> order; the definitions come from the same cache as
-    /// <see cref="GetPacket(string, string)"/>, so the two entry points share instances.
-    /// </summary>
     public Dictionary<string, Dictionary<string, PacketDefinition>> GetPackets()
     {
         var catalogue = _packetCatalogue.Value;
         var packets = new Dictionary<string, Dictionary<string, PacketDefinition>>(StringComparer.Ordinal);
 
-        // A namespace whose packet switch has no fields still appears, exactly as the old
-        // full-map build produced it; commands such as `stats` report it with total zero.
         foreach (var ns in catalogue.Namespaces)
             packets[ns] = new Dictionary<string, PacketDefinition>(StringComparer.Ordinal);
 
@@ -145,10 +49,6 @@ public class ProtocolRepository : IProtocolRepository
         return packets;
     }
 
-    /// <summary>
-    /// Packet namespaces and packet keys in output order: namespaces ordinal, then packet names
-    /// ordinal. The model is scanned once; definitions are built lazily by <see cref="GetPacket"/>.
-    /// </summary>
     private PacketCatalogue BuildPacketCatalogue()
     {
         var packetTypes = new SortedDictionary<string, TypeHistory>(StringComparer.Ordinal);
@@ -158,52 +58,93 @@ public class ProtocolRepository : IProtocolRepository
 
         var keys = new List<PacketKey>();
         foreach (var (ns, packetType) in packetTypes)
-        {
-            var names = new SortedSet<string>(StringComparer.Ordinal);
-            foreach (var (_, node) in packetType.History)
-            {
-                if (node is null) continue;
-
-                var container = (ProtodefContainer)node;
-                var nameSwitch = container.GetFiled<ProtodefSwitch>("params");
-                if (nameSwitch.Fields is null)
-                    throw new InvalidOperationException("nameSwitch.Fields is null");
-
-                foreach (var name in nameSwitch.Fields.Keys)
-                    names.Add(name);
-            }
-
-            foreach (var name in names)
+            foreach (var name in PacketNames(packetType))
                 keys.Add(new PacketKey(ns, name));
-        }
 
         return new PacketCatalogue(packetTypes.Keys.ToList(), keys);
     }
 
-    private sealed record PacketCatalogue(List<string> Namespaces, List<PacketKey> Keys);
+    private static SortedSet<string> PacketNames(TypeHistory packetType)
+    {
+        var names = new SortedSet<string>(StringComparer.Ordinal);
+        foreach (var (_, node) in packetType.History)
+        {
+            if (node is null) continue;
+
+            var container = (ProtodefContainer)node;
+            var nameSwitch = container.GetField<ProtodefSwitch>("params");
+            if (nameSwitch.Fields is null)
+                throw new InvalidOperationException("nameSwitch.Fields is null");
+
+            foreach (var name in nameSwitch.Fields.Keys)
+                names.Add(name);
+        }
+
+        return names;
+    }
+
+    private sealed record PacketCatalogue(List<string> Namespaces, List<PacketKey> Keys)
+    {
+        public bool Contains(PacketKey key) => Keys.Contains(key);
+    }
 
     public PacketDefinition GetPacket(string id)
     {
-        var parts = id.Split('.', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (TryGetPacket(id, out var packet))
+            return packet;
 
-        if (parts.Length != 3) throw new ProtocolNotFoundException($"Invalid packet id {id}");
+        var parsed = ParsePacketId(id);
+        if (parsed is null)
+            throw new ProtocolNotFoundException($"Invalid packet id {id}");
 
-        var ns = $"{parts[0]}.{parts[1]}";
-        return GetPacket(ns, parts[2]);
+        throw new ProtocolNotFoundException($"No packet found with id {parsed.Value.Namespace}.{parsed.Value.Name}");
     }
 
     public PacketDefinition GetPacket(string nameSpace, string name)
     {
-        var key = new PacketKey(nameSpace, name);
+        if (TryGetPacket(nameSpace, name, out var packet))
+            return packet;
 
-        // A single cache for both entry points: GetPackets() resolves its keys through this
-        // method, so a definition built by one path is never duplicated by the other.
-        return _packetCache.GetOrAdd(
+        throw new ProtocolNotFoundException($"No packet found with id {nameSpace}.{name}");
+    }
+
+    private bool TryGetPacket(string id, out PacketDefinition packet)
+    {
+        var parsed = ParsePacketId(id);
+        if (parsed is null)
+        {
+            packet = null!;
+            return false;
+        }
+
+        return TryGetPacket(parsed.Value.Namespace, parsed.Value.Name, out packet);
+    }
+
+    private bool TryGetPacket(string nameSpace, string name, out PacketDefinition packet)
+    {
+        var key = new PacketKey(nameSpace, name);
+        if (!_packetCatalogue.Value.Contains(key))
+        {
+            packet = null!;
+            return false;
+        }
+
+        packet = GetCachedPacket(key);
+        return true;
+    }
+
+    private PacketDefinition GetCachedPacket(PacketKey key) =>
+        _packetCache.GetOrAdd(
             key,
             static (k, self) => new Lazy<PacketDefinition>(
                 () => self.BuildSinglePacket(k.Namespace, k.Name),
                 LazyThreadSafetyMode.ExecutionAndPublication),
             this).Value;
+
+    private static (string Namespace, string Name)? ParsePacketId(string id)
+    {
+        var parts = id.Split('.', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        return parts.Length == 3 ? ($"{parts[0]}.{parts[1]}", parts[2]) : null;
     }
 
     private PacketDefinition BuildSinglePacket(string nameSpace, string name)
@@ -212,15 +153,16 @@ public class ProtocolRepository : IProtocolRepository
             ? packetType.History
             : throw new ProtocolNotFoundException($"No packet found with id {nameSpace}.{name}");
 
-        PacketDefinition? packet = null;
+        var parts = new List<PacketDefinition.PacketPart>();
+        var ids = new List<PacketIdEntry>();
 
         foreach (var kv in ranges)
         {
             if (kv.Value is null) continue;
 
             var cont = (ProtodefContainer)kv.Value;
-            var idMapper = cont.GetFiled<ProtodefMapper>("name");
-            var nameSwitch = cont.GetFiled<ProtodefSwitch>("params");
+            var idMapper = cont.GetField<ProtodefMapper>("name");
+            var nameSwitch = cont.GetField<ProtodefSwitch>("params");
 
             if (nameSwitch.Fields is null)
                 throw new InvalidOperationException("nameSwitch.Fields is null");
@@ -228,42 +170,66 @@ public class ProtocolRepository : IProtocolRepository
             if (!nameSwitch.Fields.TryGetValue(name, out var fieldType))
                 continue;
 
-            packet ??= new PacketDefinition(nameSpace, name.Pascalize(), _types);
-            packet.AddPart(kv.Key, name, CustomTypeName(fieldType));
+            parts.Add(new PacketDefinition.PacketPart(
+                kv.Key,
+                name,
+                CustomTypeName(nameSpace, name, kv.Key, "params", fieldType)));
 
-            var hexId = FindHexId(idMapper, name);
+            var hexId = FindHexId(idMapper, nameSpace, name);
             if (hexId is not null)
-                packet.PacketIds.Add(new PacketIdEntry(kv.Key, hexId.Value));
+                ids.Add(new PacketIdEntry(kv.Key, hexId.Value));
         }
 
-        if (packet is null)
+        if (parts.Count == 0)
             throw new ProtocolNotFoundException($"No packet found with id {nameSpace}.{name}");
 
-        return packet;
+        return new PacketDefinition(nameSpace, name.Pascalize(), _types, parts, ids);
     }
 
-    private static string? CustomTypeName(ProtodefType fieldType) =>
-        fieldType.IsVoid() ? null : (fieldType as ProtodefCustomType)!.Name;
+    private static string? CustomTypeName(
+        string nameSpace,
+        string packetName,
+        ProtocolRange range,
+        string fieldName,
+        ProtodefType fieldType)
+    {
+        if (fieldType.IsVoid())
+            return null;
 
-    private static int? FindHexId(ProtodefMapper idMapper, string name)
+        if (fieldType is ProtodefCustomType customType)
+            return customType.Name;
+
+        throw new ProtocolDataException(
+            $"Packet {nameSpace}.{packetName} field '{fieldName}' in range {range} " +
+            $"must reference a named type, but is {fieldType.GetType().Name}");
+    }
+
+    private static int? FindHexId(ProtodefMapper idMapper, string nameSpace, string name)
     {
         foreach (var mapping in idMapper.Mappings)
-            if (mapping.Value is not null && mapping.Value == name)
-                return Convert.ToInt32(mapping.Key, 16);
+        {
+            if (mapping.Value is null || mapping.Value != name)
+                continue;
+
+            if (TryParseHexId(mapping.Key, out var value))
+                return value;
+
+            throw new ProtocolDataException(
+                $"Invalid packet id mapping '{mapping.Key}' for packet {nameSpace}.{name}");
+        }
 
         return null;
+    }
+
+    private static bool TryParseHexId(string key, out int value)
+    {
+        var text = key.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? key[2..] : key;
+        return int.TryParse(text, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out value);
     }
 
     public ProtocolRange GetSupportedProtocols()
     {
         return _range;
-    }
-
-    public IReadOnlyList<ProtocolVersionEntry> GetVersions()
-    {
-        return _map.Protocols
-            .Select(kv => new ProtocolVersionEntry(kv.Key, kv.Value.MinecraftVersions.ToArray()))
-            .ToArray();
     }
 
     public IEnumerable<string> GetTypes()
@@ -277,15 +243,6 @@ public class ProtocolRepository : IProtocolRepository
 
     public IEnumerable<string> GetNativeTypes() => _nativeTypes;
 
-    public IEnumerable<string> GetPacketMappers()
-    {
-        return
-            from key in _types.Keys
-            let name = HistoryBuilder.NameFromPath(key)
-            where name.Equals("packet", StringComparison.OrdinalIgnoreCase)
-            select key;
-    }
-
     public TypeHistory GetTypeHistory(string id)
     {
         if (_types.TryGetValue(id, out var history))
@@ -294,18 +251,7 @@ public class ProtocolRepository : IProtocolRepository
         throw new ProtocolNotFoundException($"No type found with name {id}");
     }
 
-    public bool ContainsPacket(string id)
-    {
-        try
-        {
-            GetPacket(id);
-            return true;
-        }
-        catch (ProtocolNotFoundException)
-        {
-            return false;
-        }
-    }
+    public bool ContainsPacket(string id) => TryGetPacket(id, out _);
 
     internal static TypeHistory FindType(
         string ns,
@@ -314,9 +260,6 @@ public class ProtocolRepository : IProtocolRepository
     {
         var qualified = $"{ns}.{name}";
 
-        // The canonical candidates come first: a history group key is built with
-        // TypeKey.Canonicalize, so this is the lookup that has to agree with the grouping.
-        // The raw/Underscore/Pascalize forms keep the historical lookups working.
         var ids = new[]
         {
             TypeKey.Canonicalize(qualified),
@@ -338,6 +281,11 @@ public class ProtocolRepository : IProtocolRepository
 
     private static string GetNamespace(string id)
     {
-        return id[..id.LastIndexOf('.')];
+        var separator = id.LastIndexOf('.');
+
+        if (separator <= 0)
+            throw new ProtocolDataException($"Type id '{id}' has no namespace separator '.'");
+
+        return id[..separator];
     }
 }

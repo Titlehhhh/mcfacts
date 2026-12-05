@@ -2,10 +2,6 @@ using System.Text.Json.Nodes;
 
 namespace McFacts.Tests;
 
-/// <summary>
-/// <see cref="ProtodefType.ToJsonNode"/> is the public door the protocol layer uses to embed a
-/// schema in a larger payload; it must describe the same tree as <see cref="ProtodefType.ToJson"/>.
-/// </summary>
 public class ToJsonNodeTests
 {
     [Theory]

@@ -10,18 +10,6 @@ public sealed class ProtodefPrefixedString : ProtodefType
 
     public ProtodefType CountType { get; set; }
 
-    public override string? GetClrType()
-    {
-        return "string";
-    }
-
-    public override object Clone()
-    {
-        var owner = new ProtodefPrefixedString((ProtodefType)CountType.Clone());
-        owner.CountType.Parent = owner;
-        return owner;
-    }
-
     protected override IEnumerable<KeyValuePair<string?, ProtodefType>> ChildrenImpl
     {
         get
@@ -29,17 +17,22 @@ public sealed class ProtodefPrefixedString : ProtodefType
             yield return new KeyValuePair<string?, ProtodefType>("countType", CountType);
         }
     }
-    
+
     public override bool TryReplaceChild(string? key, ProtodefType oldChild, ProtodefType newChild)
     {
-        base.TryReplaceChild(key, oldChild, newChild);
-        if (ReferenceEquals(CountType, oldChild) || key == "countType")
-        {
-            CountType = newChild;
-            return true;
-        }
+        ArgumentNullException.ThrowIfNull(newChild);
+        if (!TrySelectChild(key, oldChild, Children, out var matchedKey))
+            return false;
 
-        return false;
+        DetachChild(oldChild);
+        CountType = newChild;
+        AttachChild(newChild, matchedKey);
+        return true;
+    }
+
+    public override object Clone()
+    {
+        return FinishClone(new ProtodefPrefixedString((ProtodefType)CountType.Clone()), this);
     }
 
     public override string ToString() => "pstring";

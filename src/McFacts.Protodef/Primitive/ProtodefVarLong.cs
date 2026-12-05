@@ -7,13 +7,8 @@ public sealed class ProtodefVarLong : ProtodefType
         return "varlong";
     }
 
-    public override string? GetClrType()
-    {
-        return "long";
-    }
-
     public override object Clone()
     {
-        return new ProtodefVarLong();
+        return FinishClone(new ProtodefVarLong(), this);
     }
 }

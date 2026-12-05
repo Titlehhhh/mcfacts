@@ -8,15 +8,6 @@ using Protodef.Primitive;
 
 namespace Protodef;
 
-/// <summary>
-/// Writes a ProtoDef type tree to JSON without the reflection-based serializer. The shapes match
-/// the schema shape the model declared through attributes before the writer took over: primitives
-/// are bare strings, everything else is a two-element array <c>[name, payload]</c>.
-/// </summary>
-/// <remarks>
-/// There is one traversal (<see cref="ToNode"/>); the text form renders the node it builds. That
-/// keeps the two forms from drifting: a construct that is modelled in one is modelled in both.
-/// </remarks>
 internal static class ProtodefJsonWriter
 {
     public static string ToJson(ProtodefType type)
@@ -29,8 +20,6 @@ internal static class ProtodefJsonWriter
 
         return Encoding.UTF8.GetString(stream.ToArray());
     }
-
-    // ---- JsonNode form (used to compose the schema payload) --------------------------------
 
     private static void AddNode(JsonArray array, JsonNode? node) => array.Add(node);
 
@@ -86,7 +75,9 @@ internal static class ProtodefJsonWriter
                 break;
             case ProtodefPrefixedString prefixed:
                 AddNode(wrapper, JsonValue.Create(ProtodefTypeNames.PrefixedString.Name));
-                AddNode(wrapper, new JsonObject { ["countType"] = ToNode(prefixed.CountType) });
+                if (prefixed.CountType is null)
+                    throw new JsonException("A pstring requires a non-null 'countType'.");
+                AddNode(wrapper, new JsonObject { [ProtodefJsonKeys.CountType] = ToNode(prefixed.CountType) });
                 break;
             case ProtodefCustomSwitch customSwitch:
                 AddNode(wrapper, JsonValue.Create(customSwitch.Owner));
@@ -98,7 +89,7 @@ internal static class ProtodefJsonWriter
                 break;
             case ProtodefTopBitSetTerminatedArray topBitSet:
                 AddNode(wrapper, JsonValue.Create(ProtodefTypeNames.TopBitSetTerminatedArray.Name));
-                AddNode(wrapper, new JsonObject { ["type"] = ToNode(topBitSet.Type) });
+                AddNode(wrapper, new JsonObject { [ProtodefJsonKeys.Type] = ToNode(topBitSet.Type) });
                 break;
             case ProtodefOption option:
                 AddNode(wrapper, JsonValue.Create(ProtodefTypeNames.Option.Name));
@@ -115,24 +106,24 @@ internal static class ProtodefJsonWriter
                 AddNode(wrapper, JsonValue.Create(ProtodefTypeNames.RegistryEntryHolder.Name));
                 AddNode(wrapper, new JsonObject
                 {
-                    ["baseName"] = JsonValue.Create(holder.BaseName),
-                    ["otherwise"] = FieldNode(holder.Otherwise)
+                    [ProtodefJsonKeys.BaseName] = JsonValue.Create(holder.BaseName),
+                    [ProtodefJsonKeys.Otherwise] = FieldNode(holder.Otherwise)
                 });
                 break;
             case ProtodefRegistryEntryHolderSet holderSet:
                 AddNode(wrapper, JsonValue.Create(ProtodefTypeNames.RegistryEntryHolderSet.Name));
                 AddNode(wrapper, new JsonObject
                 {
-                    ["base"] = FieldNode(holderSet.Base),
-                    ["otherwise"] = FieldNode(holderSet.Otherwise)
+                    [ProtodefJsonKeys.Base] = FieldNode(holderSet.Base),
+                    [ProtodefJsonKeys.Otherwise] = FieldNode(holderSet.Otherwise)
                 });
                 break;
             case ProtodefLoop loop:
                 AddNode(wrapper, JsonValue.Create(loop.LoopName));
                 AddNode(wrapper, new JsonObject
                 {
-                    ["endVal"] = JsonValue.Create(loop.EndValue),
-                    ["type"] = ToNode(loop.Type)
+                    [ProtodefJsonKeys.EndVal] = JsonValue.Create(loop.EndValue),
+                    [ProtodefJsonKeys.Type] = ToNode(loop.Type)
                 });
                 break;
             default:
@@ -147,28 +138,28 @@ internal static class ProtodefJsonWriter
     {
         var node = new JsonObject();
         if (field.WireIndex is { } wireIndex)
-            node["wireIndex"] = JsonValue.Create(wireIndex);
+            node[ProtodefJsonKeys.WireIndex] = JsonValue.Create(wireIndex);
         if (field.Anon is { } anon)
-            node["anon"] = JsonValue.Create(anon);
+            node[ProtodefJsonKeys.Anon] = JsonValue.Create(anon);
         if (field.Name is not null)
-            node["name"] = JsonValue.Create(field.Name);
-        node["type"] = ToNode(field.Type);
+            node[ProtodefJsonKeys.Name] = JsonValue.Create(field.Name);
+        node[ProtodefJsonKeys.Type] = ToNode(field.Type);
         return node;
     }
 
     private static JsonObject BitFieldNode(ProtodefBitFieldNode node) =>
         new()
         {
-            ["name"] = JsonValue.Create(node.Name),
-            ["size"] = JsonValue.Create(node.Size),
-            ["signed"] = JsonValue.Create(node.Signed)
+            [ProtodefJsonKeys.Name] = JsonValue.Create(node.Name),
+            [ProtodefJsonKeys.Size] = JsonValue.Create(node.Size),
+            [ProtodefJsonKeys.Signed] = JsonValue.Create(node.Signed)
         };
 
     private static JsonObject BitFlagsNode(ProtodefBitFlags flags)
     {
         var node = new JsonObject
         {
-            ["type"] = JsonValue.Create(flags.Type)
+            [ProtodefJsonKeys.Type] = JsonValue.Create(flags.Type)
         };
 
         var values = new JsonArray();
@@ -181,11 +172,11 @@ internal static class ProtodefJsonWriter
                     $"Flag must be a string, but got {flag?.GetType().Name ?? "null"}");
         }
 
-        node["flags"] = values;
+        node[ProtodefJsonKeys.Flags] = values;
         if (flags.Big)
-            node["big"] = JsonValue.Create(true);
+            node[ProtodefJsonKeys.Big] = JsonValue.Create(true);
         if (flags.Shift != 0)
-            node["shift"] = JsonValue.Create(flags.Shift);
+            node[ProtodefJsonKeys.Shift] = JsonValue.Create(flags.Shift);
         return node;
     }
 
@@ -193,21 +184,21 @@ internal static class ProtodefJsonWriter
     {
         var node = new JsonObject();
         if (buffer.CountType is not null)
-            node["countType"] = ToNode(buffer.CountType);
+            node[ProtodefJsonKeys.CountType] = ToNode(buffer.CountType);
         if (buffer.Count is not null)
-            node["count"] = CountNode(buffer.Count);
+            node[ProtodefJsonKeys.Count] = CountNode(buffer.Count);
         if (buffer.Rest is { } rest)
-            node["rest"] = JsonValue.Create(rest);
+            node[ProtodefJsonKeys.Rest] = JsonValue.Create(rest);
         return node;
     }
 
     private static JsonObject ArrayNode(ProtodefArray array)
     {
-        var node = new JsonObject { ["type"] = ToNode(array.Type) };
+        var node = new JsonObject { [ProtodefJsonKeys.Type] = ToNode(array.Type) };
         if (array.CountType is not null)
-            node["countType"] = ToNode(array.CountType);
+            node[ProtodefJsonKeys.CountType] = ToNode(array.CountType);
         if (array.Count is not null)
-            node["count"] = CountNode(array.Count);
+            node[ProtodefJsonKeys.Count] = CountNode(array.Count);
         return node;
     }
 
@@ -218,26 +209,26 @@ internal static class ProtodefJsonWriter
             mappings[key] = JsonValue.Create(value);
         return new JsonObject
         {
-            ["type"] = ToNode(mapper.Type),
-            ["mappings"] = mappings
+            [ProtodefJsonKeys.Type] = ToNode(mapper.Type),
+            [ProtodefJsonKeys.Mappings] = mappings
         };
     }
 
     private static JsonObject SwitchNode(ProtodefSwitch sw)
     {
-        var node = new JsonObject { ["compareTo"] = JsonValue.Create(sw.CompareTo) };
+        var node = new JsonObject { [ProtodefJsonKeys.CompareTo] = JsonValue.Create(sw.CompareTo) };
         if (sw.CompareToValue is not null)
-            node["compareToValue"] = JsonValue.Create(sw.CompareToValue);
+            node[ProtodefJsonKeys.CompareToValue] = JsonValue.Create(sw.CompareToValue);
         if (sw.Fields is not null)
         {
             var fields = new JsonObject();
             foreach (var (key, value) in sw.Fields)
                 fields[key] = ToNode(value);
-            node["fields"] = fields;
+            node[ProtodefJsonKeys.Fields] = fields;
         }
 
         if (sw.Default is not null)
-            node["default"] = ToNode(sw.Default);
+            node[ProtodefJsonKeys.Default] = ToNode(sw.Default);
 
         return node;
     }

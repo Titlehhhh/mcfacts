@@ -1,39 +1,26 @@
-﻿using System.Collections;
-
-namespace Protodef;
+﻿namespace Protodef;
 
 public sealed class ProtodefNamespace : ProtodefType
 {
     public Dictionary<string, ProtodefType> Types { get; set; } = new();
 
     protected override IEnumerable<KeyValuePair<string?, ProtodefType>> ChildrenImpl
-        => Types.Select(x 
-            => new KeyValuePair<string?, ProtodefType>(x.Key, x.Value));
+        => Types
+            .Where(x => x.Value is not null)
+            .Select(x => new KeyValuePair<string?, ProtodefType>(x.Key, x.Value));
 
     public override bool TryReplaceChild(string? key, ProtodefType oldChild, ProtodefType newChild)
     {
-        base.TryReplaceChild(key, oldChild, newChild);
+        ArgumentNullException.ThrowIfNull(newChild);
+        if (!TrySelectChild(key, oldChild, Children, out var matchedKey))
+            return false;
 
-        if (key is not null
-            && Types.TryGetValue(key, out var candidate)
-            && ReferenceEquals(candidate, oldChild))
-        {
-            Types[key] = newChild;
-            return true;
-        }
-
-        foreach (var item in Types)
-        {
-            if (ReferenceEquals(item.Value, oldChild))
-            {
-                Types[item.Key] = newChild;
-                return true;
-            }
-        }
-
-        return false;
+        DetachChild(oldChild);
+        Types[matchedKey!] = newChild;
+        AttachChild(newChild, matchedKey);
+        return true;
     }
-    
+
     public override object Clone()
     {
         var owner = new ProtodefNamespace
@@ -43,8 +30,6 @@ public sealed class ProtodefNamespace : ProtodefType
                 .ToDictionary()
         };
 
-        foreach (var item in owner.Types) item.Value.Parent = owner;
-
-        return owner;
+        return FinishClone(owner, this);
     }
 }
